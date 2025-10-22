@@ -1,0 +1,11 @@
+working_dir: ./
+excludes:
+  - "**/*.parquet"
+  - "**/*.jsonl"
+  - "dataset/"
+  - ".git/"
+  - "__pycache__/"
+  - "*.log"
+env_vars:
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  CUDA_DEVICE_MAX_CONNECTIONS: "1"
