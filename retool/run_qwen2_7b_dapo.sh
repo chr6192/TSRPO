@@ -5,7 +5,7 @@ export VLLM_USE_V1=1
 
 # ================= data/model/tool =================
 DATA_ROOT=$(pwd)
-HDFS_ROOT="$(dirname ${PATH_TO_PROJ})"
+HDFS_ROOT="$(dirname ${DATA_ROOT})"
 
 # runtime_env
 CONFIG_PATH=$DATA_ROOT/retool
@@ -60,7 +60,6 @@ log_prob_max_token_len_per_gpu=$(( actor_max_token_len_per_gpu * 1 ))
 
 GPUS=8
 ray start --head --node-ip-address 127.0.0.1 --num-gpus $GPUS
-sleep 45
 
 ray job submit --address="http://127.0.0.1:8265" \
     --runtime-env="$CONFIG_PATH/runtime_env.yaml" \
