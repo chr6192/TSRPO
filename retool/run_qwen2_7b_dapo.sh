@@ -4,9 +4,8 @@ export VLLM_USE_V1=1
 # export CUDA_HOME=$(dirname $(dirname $(which nvcc))) 2>/dev/null || export CUDA_HOME=/usr/local/cuda
 
 # ================= data/model/tool =================
-HDFS_ROOT=/mnt/workspace/congling
-DATA_ROOT=/mnt/workspace/congling/TSRPO
-PATH_TO_PROJ=$(pwd)
+DATA_ROOT=$(pwd)
+HDFS_ROOT="$(dirname ${PATH_TO_PROJ})"
 
 # runtime_env
 CONFIG_PATH=$DATA_ROOT/retool
