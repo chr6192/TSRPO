@@ -1,6 +1,8 @@
 set -x
-ulimit -n 65535
-export VLLM_USE_V1=1
+# export VLLM_USE_V1=1
+# export CUDA_HOME=/usr/local/cuda
+# export PATH=$CUDA_HOME/bin:$PATH
+# export LD_LIBRARY_PATH=$CUDA_HOME/lib64:$LD_LIBRARY_PATH
 # export CUDA_HOME=$(dirname $(dirname $(which nvcc))) 2>/dev/null || export CUDA_HOME=/usr/local/cuda
 
 # ================= data/model/tool =================
@@ -40,23 +42,22 @@ kl_loss_coef=0.0
 clip_ratio_low=0.2
 clip_ratio_high=0.28
 
-max_turns=16
+max_turns=8
 max_prompt_length=2048
-max_response_length=8192
+max_response_length=16384
 actor_lr=1e-6
 
-train_batch_size=16
-ppo_mini_batch_size=4
-n_resp_per_prompt=4
-n_resp_per_prompt_val=4
-
+train_batch_size=64
+ppo_mini_batch_size=16
+n_resp_per_prompt=16
+n_resp_per_prompt_val=30
 # ================= perfomance =================
-infer_tp=1 # vllm
-train_sp=1 # train
+infer_tp=4 # vllm
+train_sp=4 # train
 offload=True
 
 actor_max_token_len_per_gpu=$(( (max_prompt_length + max_response_length) * 1 ))
-log_prob_max_token_len_per_gpu=$(( actor_max_token_len_per_gpu * 1 ))
+log_prob_max_token_len_per_gpu=$(( actor_max_token_len_per_gpu * 4 ))
 
 GPUS=8
 ray start --head --node-ip-address 127.0.0.1 --num-gpus $GPUS
@@ -96,7 +97,7 @@ ray job submit --address="http://127.0.0.1:8265" \
     actor_rollout_ref.actor.fsdp_config.param_offload=$offload \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=$offload \
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$log_prob_max_token_len_per_gpu \
-    actor_rollout_ref.rollout.name=vllm \
+    actor_rollout_ref.rollout.name=sglang \
     actor_rollout_ref.rollout.mode=async \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$infer_tp \
     actor_rollout_ref.rollout.multi_turn.enable=True \
