@@ -14,6 +14,10 @@ from functools import wraps
 import hydra
 from omegaconf import DictConfig
 
+# ========== 第一步：注入配置支持 ==========
+from tree_search import inject_tree_config_support
+inject_tree_config_support()
+
 # Monkey patch 策略：在 import verl.trainer.main_ppo 之前注入我们的逻辑
 def patch_agent_loop_worker():
     """Patch AgentLoopWorker 创建逻辑"""
