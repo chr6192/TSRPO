@@ -1,11 +1,11 @@
 """
 Tree Retool Reward - 深度感知的 retool 奖励函数
 """
-import sys
-import os
+# import sys
+# import os
 
-# 添加 retool 目录到路径
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'retool'))
+# # 添加 retool 目录到路径
+# sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'retool'))
 
 from retool import compute_score as retool_compute_score
 

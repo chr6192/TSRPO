@@ -27,6 +27,8 @@ from .tree_visualization import (
     log_tree_statistics,
     create_tree_summary_html,
 )
+from .retool_tree_dataset import TreeRetoolDataset
+from .retool_tree_reward import compute_tree_score
 
 # TreeAgentLoop is registered via @register("tree_agent") decorator
 _ = [TreeAgentLoop]
@@ -50,4 +52,7 @@ __all__ = [
     "save_tree_batch_visualization",
     "log_tree_statistics",
     "create_tree_summary_html",
+    # Dataset and reward
+    "TreeRetoolDataset",
+    "compute_tree_score",
 ]
