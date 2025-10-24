@@ -1,0 +1,53 @@
+"""
+Tree Search Rollout for TSRPO
+
+This module provides tree-structured rollout capabilities for RL training,
+supporting multi-branch exploration with prefix caching and tree-aware advantages.
+"""
+
+from .tree_agent_loop import TreeAgentLoop
+from .tree_server_manager import TreeAwareLLMServerManager
+# Note: TreeAgentLoopWorker 不导入，因为不能继承 Ray actor
+# 使用 monkey patching 或直接使用 TreeAgentLoop
+from .tree_advantage import (
+    compute_tree_aware_advantage,
+    compute_tree_grpo_advantage,
+    tree_advantage_stats,
+)
+from .tree_utils import (
+    is_tree_search_batch,
+    get_sibling_groups,
+    get_tree_depths,
+    apply_depth_aware_reward_shaping,
+    get_tree_statistics,
+)
+from .tree_visualization import (
+    visualize_tree_structure,
+    save_tree_batch_visualization,
+    log_tree_statistics,
+    create_tree_summary_html,
+)
+
+# TreeAgentLoop is registered via @register("tree_agent") decorator
+_ = [TreeAgentLoop]
+
+__all__ = [
+    # Core components
+    "TreeAgentLoop",
+    "TreeAwareLLMServerManager",
+    # Advantage computation
+    "compute_tree_aware_advantage",
+    "compute_tree_grpo_advantage",
+    "tree_advantage_stats",
+    # Utilities
+    "is_tree_search_batch",
+    "get_sibling_groups",
+    "get_tree_depths",
+    "apply_depth_aware_reward_shaping",
+    "get_tree_statistics",
+    # Visualization
+    "visualize_tree_structure",
+    "save_tree_batch_visualization",
+    "log_tree_statistics",
+    "create_tree_summary_html",
+]

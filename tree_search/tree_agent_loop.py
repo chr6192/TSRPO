@@ -1,0 +1,452 @@
+"""
+Tree-structured agent loop with prefix sharing support.
+
+This module implements tree search sampling for multi-turn conversations,
+where each LLM generation creates multiple branches, forming a tree structure.
+Designed to work with SGLang's cross-request prefix sharing for efficiency.
+"""
+import asyncio
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any, Optional
+from uuid import uuid4
+
+import numpy as np
+
+from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
+from verl.experimental.agent_loop.tool_parser import ToolParser
+from verl.tools.utils.tool_registry import initialize_tools_from_config
+from verl.utils.profiler import simple_timer
+from verl.utils.rollout_trace import rollout_trace_op
+
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@dataclass
+class TreeNode:
+    """Tree node for tree search sampling."""
+    
+    node_id: str
+    """Unique identifier for this node."""
+    
+    prompt_ids: list[int]
+    """Full prompt token ids up to this node."""
+    
+    response_mask: list[int]
+    """Response mask: 1 for LLM tokens, 0 for tool/observation tokens."""
+    
+    depth: int
+    """Depth in the tree (0 for root)."""
+    
+    parent_id: Optional[str] = None
+    """Parent node ID for prefix sharing."""
+    
+    branch_idx: int = 0
+    """Branch index among siblings."""
+    
+    messages: list[dict] = field(default_factory=list)
+    """Chat messages up to this node."""
+    
+    is_terminal: bool = False
+    """Whether this node is a leaf (no more tool calls)."""
+    
+    metrics: dict = field(default_factory=dict)
+    """Performance metrics for this branch."""
+    
+    user_turns: int = 0
+    """Number of user turns."""
+    
+    assistant_turns: int = 0
+    """Number of assistant turns."""
+
+
+@register("tree_agent")
+class TreeAgentLoop(AgentLoopBase):
+    """
+    Tree-structured agent loop with prefix sharing support.
+    
+    Each LLM generation creates n_branches, forming a tree structure.
+    All leaf trajectories are returned for downstream RL training.
+    """
+    
+    @classmethod
+    def init_class(cls, config, tokenizer, **kwargs):
+        if cls._class_initialized:
+            return
+        cls._class_initialized = True
+        print("Performing class-level TreeAgentLoop initialization")
+        
+        # Initialize tools
+        cls.tokenizer = tokenizer
+        cls.max_user_turns = config.actor_rollout_ref.rollout.multi_turn.max_user_turns
+        cls.max_assistant_turns = config.actor_rollout_ref.rollout.multi_turn.max_assistant_turns
+        cls.max_parallel_calls = config.actor_rollout_ref.rollout.multi_turn.max_parallel_calls
+        cls.max_tool_response_length = config.actor_rollout_ref.rollout.multi_turn.max_tool_response_length
+        cls.tool_response_truncate_side = config.actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side
+        
+        tool_config_path = config.actor_rollout_ref.rollout.multi_turn.tool_config_path
+        tool_list = initialize_tools_from_config(tool_config_path) if tool_config_path else []
+        cls.tools = {tool.name: tool for tool in tool_list}
+        cls.tool_schemas = [tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for tool in tool_list]
+        cls.tool_parser = ToolParser.get_tool_parser(config.actor_rollout_ref.rollout.multi_turn.format, cls.tokenizer)
+        
+        # Tree-specific parameters
+        cls.n_branches = config.actor_rollout_ref.rollout.multi_turn.get('n_branches', 2)
+        cls.max_tree_depth = config.actor_rollout_ref.rollout.multi_turn.get('max_tree_depth', 3)
+        cls.tree_mode = config.actor_rollout_ref.rollout.multi_turn.get('tree_mode', 'full')  # 'full' or 'best_only'
+        
+        cls.prompt_length = config.actor_rollout_ref.rollout.prompt_length
+        cls.response_length = config.actor_rollout_ref.rollout.response_length
+        cls.system_prompt = tokenizer.apply_chat_template([{}], add_generation_prompt=False, tokenize=True)
+        
+        print(f"TreeAgentLoop initialized: n_branches={cls.n_branches}, max_depth={cls.max_tree_depth}, mode={cls.tree_mode}")
+    
+    @rollout_trace_op
+    async def run(self, messages: list[dict[str, Any]], sampling_params: dict[str, Any]) -> dict[str, Any]:
+        """
+        Run tree search sampling.
+        
+        Returns:
+            dict with:
+                - trajectories: list[AgentLoopOutput] - all leaf trajectories
+                - tree_structure: dict - tree metadata for relative advantage computation
+        """
+        metrics = {"total": {}}
+        base_request_id = uuid4().hex
+        
+        # Initialize root node
+        root_prompt_ids = await self.loop.run_in_executor(
+            None,
+            lambda: self.tokenizer.apply_chat_template(
+                messages, tools=self.tool_schemas, add_generation_prompt=True, tokenize=True
+            ),
+        )
+        
+        root = TreeNode(
+            node_id=f"{base_request_id}_root",
+            prompt_ids=root_prompt_ids,
+            response_mask=[],
+            depth=0,
+            messages=messages.copy(),
+        )
+        
+        # BFS traversal
+        current_layer = [root]
+        all_leaves = []
+        layer_idx = 0
+        
+        while current_layer and layer_idx < self.max_tree_depth:
+            with simple_timer(f"layer_{layer_idx}", metrics["total"]):
+                next_layer, new_leaves = await self._expand_layer(current_layer, sampling_params, metrics)
+            
+            all_leaves.extend(new_leaves)
+            current_layer = [node for node in next_layer if not node.is_terminal]
+            layer_idx += 1
+        
+        # All remaining nodes are leaves
+        all_leaves.extend(current_layer)
+        
+        if not all_leaves:
+            # Fallback: root is the only trajectory
+            all_leaves = [root]
+        
+        print(f"Tree search completed: {len(all_leaves)} leaf trajectories from {layer_idx} layers")
+        
+        # Convert leaves to AgentLoopOutput format
+        trajectories = [self._node_to_output(leaf) for leaf in all_leaves]
+        
+        # Build tree structure for relative advantage computation
+        tree_structure = self._build_tree_structure(all_leaves, root.node_id)
+        
+        return {
+            "trajectories": trajectories,
+            "tree_structure": tree_structure,
+            "metrics": metrics,
+        }
+    
+    async def _expand_layer(
+        self, 
+        nodes: list[TreeNode], 
+        sampling_params: dict,
+        metrics: dict
+    ) -> tuple[list[TreeNode], list[TreeNode]]:
+        """
+        Expand one layer of the tree.
+        
+        Returns:
+            (next_layer, new_leaves): Next layer nodes and newly found terminal nodes
+        """
+        all_tasks = []
+        
+        # Create expansion tasks for all nodes and their branches
+        for node in nodes:
+            # Check termination conditions at node level
+            if self._should_terminate_node(node):
+                node.is_terminal = True
+                continue
+            
+            # Create n_branches for this node
+            for branch_idx in range(self.n_branches):
+                task_info = {
+                    'parent_node': node,
+                    'branch_idx': branch_idx,
+                }
+                task = self._expand_branch(node, branch_idx, sampling_params, task_info)
+                all_tasks.append(task)
+        
+        # Execute all branches concurrently
+        with simple_timer("concurrent_expansion", metrics["total"]):
+            results = await asyncio.gather(*all_tasks, return_exceptions=True)
+        
+        # Process results
+        next_layer = []
+        new_leaves = []
+        
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error(f"Branch expansion failed: {result}")
+                continue
+            
+            child_node = result
+            if child_node.is_terminal:
+                new_leaves.append(child_node)
+            else:
+                next_layer.append(child_node)
+        
+        return next_layer, new_leaves
+    
+    async def _expand_branch(
+        self,
+        parent_node: TreeNode,
+        branch_idx: int,
+        sampling_params: dict,
+        task_info: dict
+    ) -> TreeNode:
+        """Expand a single branch from parent node."""
+        
+        branch_request_id = f"{parent_node.node_id}_b{branch_idx}"
+        metrics = {}
+        
+        # LLM generation with parent prefix sharing
+        with simple_timer("generate", metrics):
+            response_ids = await self._generate_with_prefix(
+                request_id=branch_request_id,
+                parent_request_id=parent_node.node_id,
+                prompt_ids=parent_node.prompt_ids,
+                sampling_params=sampling_params
+            )
+        
+        # Update prompt and mask
+        new_prompt_ids = parent_node.prompt_ids + response_ids
+        new_response_mask = parent_node.response_mask + [1] * len(response_ids)
+        
+        # Parse tool calls
+        with simple_timer("parse_tools", metrics):
+            _, tool_calls = await self.tool_parser.extract_tool_calls(response_ids)
+        
+        # Execute tools if any
+        tool_response_ids = []
+        if tool_calls:
+            with simple_timer("execute_tools", metrics):
+                tool_responses = await self._execute_tools_parallel(tool_calls)
+                if not any(isinstance(r, Exception) for r in tool_responses):
+                    tool_response_ids = await self._tokenize_tool_responses(tool_responses)
+                    new_prompt_ids += tool_response_ids
+                    new_response_mask += [0] * len(tool_response_ids)
+        
+        # Create child node
+        child_node = TreeNode(
+            node_id=branch_request_id,
+            prompt_ids=new_prompt_ids,
+            response_mask=new_response_mask,
+            depth=parent_node.depth + 1,
+            parent_id=parent_node.node_id,
+            branch_idx=branch_idx,
+            messages=[],  # Can be reconstructed if needed
+            is_terminal=len(tool_calls) == 0 or len(new_response_mask) >= self.response_length,
+            metrics=metrics,
+            user_turns=parent_node.user_turns + (1 if tool_calls else 0),
+            assistant_turns=parent_node.assistant_turns + 1,
+        )
+        
+        return child_node
+    
+    async def _generate_with_prefix(
+        self,
+        request_id: str,
+        parent_request_id: str,
+        prompt_ids: list[int],
+        sampling_params: dict
+    ) -> list[int]:
+        """
+        Generate with parent prefix sharing.
+        
+        Note: This assumes server_manager has been extended to support parent_request_id.
+        For now, falls back to standard generate if not available.
+        """
+        # Check if server_manager supports prefix sharing
+        if hasattr(self.server_manager, 'generate_with_parent'):
+            return await self.server_manager.generate_with_parent(
+                request_id=request_id,
+                parent_request_id=parent_request_id,
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+            )
+        else:
+            # Fallback to standard generation
+            return await self.server_manager.generate(
+                request_id=request_id,
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+            )
+    
+    async def _execute_tools_parallel(self, tool_calls: list) -> list[dict]:
+        """Execute multiple tools in parallel."""
+        tasks = [self._call_tool(tc) for tc in tool_calls[:self.max_parallel_calls]]
+        return await asyncio.gather(*tasks)
+    
+    async def _call_tool(self, tool_call) -> dict:
+        """Execute a single tool call."""
+        tool, instance_id = None, None
+        try:
+            tool_name = tool_call.name
+            tool_args = json.loads(tool_call.arguments)
+            tool = self.tools[tool_name]
+            
+            instance_id = await tool.create()
+            tool_response, _, _ = await tool.execute(instance_id, tool_args)
+        except Exception as e:
+            logger.exception(f"Tool execution failed: {e}")
+            return e
+        finally:
+            if tool and instance_id:
+                await tool.release(instance_id)
+        
+        # Truncate if needed
+        if len(tool_response) > self.max_tool_response_length:
+            if self.tool_response_truncate_side == "left":
+                tool_response = tool_response[:self.max_tool_response_length] + "...(truncated)"
+            elif self.tool_response_truncate_side == "right":
+                tool_response = "(truncated)..." + tool_response[-self.max_tool_response_length:]
+            else:
+                length = self.max_tool_response_length // 2
+                tool_response = tool_response[:length] + "...(truncated)..." + tool_response[-length:]
+        
+        return {"role": "tool", "content": tool_response}
+    
+    async def _tokenize_tool_responses(self, tool_responses: list[dict]) -> list[int]:
+        """Tokenize tool responses."""
+        tool_response_ids = await self.loop.run_in_executor(
+            None,
+            lambda: self.tokenizer.apply_chat_template(
+                tool_responses, add_generation_prompt=True, tokenize=True
+            ),
+        )
+        # Remove system prompt
+        return tool_response_ids[len(self.system_prompt):]
+    
+    def _should_terminate_node(self, node: TreeNode) -> bool:
+        """Check if node should terminate (not expand further)."""
+        if len(node.response_mask) >= self.response_length:
+            return True
+        if self.max_assistant_turns and node.assistant_turns >= self.max_assistant_turns:
+            return True
+        if self.max_user_turns and node.user_turns >= self.max_user_turns:
+            return True
+        return False
+    
+    def _node_to_output(self, node: TreeNode) -> AgentLoopOutput:
+        """Convert tree node to AgentLoopOutput format."""
+        # Split into prompt and response
+        # Assume first len(root_prompt) tokens are prompt, rest are response
+        # For simplicity, we use a heuristic: find where response_mask starts
+        if node.response_mask:
+            # The response starts where we have mask
+            total_len = len(node.prompt_ids)
+            response_len = len(node.response_mask)
+            prompt_len = total_len - response_len
+            
+            prompt_ids = node.prompt_ids[:prompt_len]
+            response_ids = node.prompt_ids[prompt_len:]
+        else:
+            # No response, entire thing is prompt (shouldn't happen)
+            prompt_ids = node.prompt_ids
+            response_ids = []
+            node.response_mask = []
+        
+        return AgentLoopOutput(
+            prompt_ids=prompt_ids,
+            response_ids=response_ids[:self.response_length],
+            response_mask=node.response_mask[:self.response_length],
+            num_turns=node.user_turns + node.assistant_turns + 1,
+            metrics=node.metrics,
+        )
+    
+    def _build_tree_structure(self, leaves: list[TreeNode], root_id: str) -> dict:
+        """
+        Build tree structure metadata for relative advantage computation.
+        
+        Returns a dict that can be stored in non_tensor_batch for later use.
+        """
+        # Build parent-child relationships
+        node_map = {root_id: {"id": root_id, "children": [], "depth": 0}}
+        
+        for leaf in leaves:
+            # Reconstruct path from leaf to root
+            current_id = leaf.node_id
+            parent_id = leaf.parent_id
+            depth = leaf.depth
+            
+            if current_id not in node_map:
+                node_map[current_id] = {
+                    "id": current_id,
+                    "parent_id": parent_id,
+                    "children": [],
+                    "depth": depth,
+                    "branch_idx": leaf.branch_idx,
+                    "is_leaf": True,
+                }
+            
+            # Track all nodes in the path
+            while parent_id and parent_id not in node_map:
+                node_map[parent_id] = {
+                    "id": parent_id,
+                    "children": [],
+                    "depth": depth - 1,
+                }
+                # Can't easily reconstruct parent chain without storing full tree
+                # This is a simplified version
+                break
+        
+        # Build adjacency for relative advantage computation
+        tree_metadata = {
+            "n_leaves": len(leaves),
+            "n_branches": self.n_branches,
+            "max_depth": max(leaf.depth for leaf in leaves) if leaves else 0,
+            "leaf_ids": [leaf.node_id for leaf in leaves],
+            "node_map": node_map,
+            # For relative advantage: map each leaf index to its siblings
+            "sibling_groups": self._compute_sibling_groups(leaves),
+        }
+        
+        return tree_metadata
+    
+    def _compute_sibling_groups(self, leaves: list[TreeNode]) -> list[list[int]]:
+        """
+        Group leaf indices by their parent (siblings).
+        
+        Returns: List of sibling groups, where each group is a list of leaf indices.
+        This enables computing relative advantages among sibling trajectories.
+        """
+        from collections import defaultdict
+        parent_to_leaves = defaultdict(list)
+        
+        for idx, leaf in enumerate(leaves):
+            parent_id = leaf.parent_id if leaf.parent_id else "root"
+            parent_to_leaves[parent_id].append(idx)
+        
+        return list(parent_to_leaves.values())
+
