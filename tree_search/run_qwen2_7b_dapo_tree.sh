@@ -11,27 +11,29 @@ set -x
 # 4. 添加 batch size 管理和深度感知 reward shaping
 
 # ================= data/model/tool =================
+CURRENT_DATE=$(date +"%m%d-%H%M")
+
 DATA_ROOT=$(pwd)
 HDFS_ROOT="$(dirname ${DATA_ROOT})"
 
 # runtime_env
 CONFIG_PATH=$DATA_ROOT/retool
-
 # tool
 tool_config_path=$DATA_ROOT/retool/sandbox_fusion_tool_config.yaml
 
 dapo_math_17k=$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k
 aime_2024=$DATA_ROOT/dataset/BytedTsinghua-SIA/AIME_2024
 
-model_path=$HDFS_ROOT/checkpoint/retool-sft-qwen3-8b/global_step_186/huggingface
+# model_path=$HDFS_ROOT/checkpoint/retool-sft-qwen3-8b/global_step_186/huggingface
+model_path=$HDFS_ROOT/models/Qwen3-0.6B
 
 train_files="['$dapo_math_17k']"
 test_files="['$aime_2024']"
 
 # swanlab
-project_name=retool_tree
-experiment_name=qwen3-8b_dapo_tree
-default_local_dir=$HDFS_ROOT/checkpoint/$project_name-$experiment_name
+project_name=retool
+experiment_name=qwen3-8b_dapo_tree_$CURRENT_DATE
+default_local_dir=$HDFS_ROOT/checkpoint/$project_name/$experiment_name
 
 # ================= algorithm =================
 adv_estimator=grpo
@@ -46,13 +48,13 @@ clip_ratio_high=0.28
 
 max_turns=8
 max_prompt_length=2048
-max_response_length=16384
+max_response_length=8192
 actor_lr=1e-6
 
 # ================= Tree Search 参数 =================
 # 树搜索核心参数
 n_branches=3                    # 每个节点的分支数（建议 2-4）
-max_tree_depth=2                # 树的最大深度（建议 2-3）
+max_tree_depth=3               # 树的最大深度（建议 2-3）
 tree_mode="full"                # 'full' 或 'best_only'（未实现）
 
 # Tree advantage 参数
@@ -105,6 +107,10 @@ ray job submit --address="http://127.0.0.1:8265" \
     +algorithm.tree_temperature=$tree_temperature \
     +algorithm.tree_prune_ratio=$tree_prune_ratio \
     +algorithm.tree_reward_shaping=$tree_reward_shaping \
+    +tree_max_batch_size=$tree_max_batch_size \
+    +tree_save_visualization=$tree_save_visualization \
+    +tree_visualization_dir=$tree_visualization_dir \
+    +tree_viz_max_trees=$tree_viz_max_trees \
     data.train_files="$train_files" \
     data.val_files="$test_files" \
     data.return_raw_chat=True \
@@ -141,20 +147,16 @@ ray job submit --address="http://127.0.0.1:8265" \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=$max_turns \
     actor_rollout_ref.rollout.multi_turn.tool_config_path=$tool_config_path \
     actor_rollout_ref.rollout.multi_turn.format=hermes \
-    actor_rollout_ref.rollout.multi_turn.n_branches=$n_branches \
-    actor_rollout_ref.rollout.multi_turn.max_tree_depth=$max_tree_depth \
-    actor_rollout_ref.rollout.multi_turn.tree_mode=$tree_mode \
-    actor_rollout_ref.rollout.multi_turn.max_load_threshold=$max_load_threshold \
-    actor_rollout_ref.rollout.multi_turn.sibling_threshold=$sibling_threshold \
+    +actor_rollout_ref.rollout.multi_turn.n_branches=$n_branches \
+    +actor_rollout_ref.rollout.multi_turn.max_tree_depth=$max_tree_depth \
+    +actor_rollout_ref.rollout.multi_turn.tree_mode=$tree_mode \
+    +actor_rollout_ref.rollout.multi_turn.max_load_threshold=$max_load_threshold \
+    +actor_rollout_ref.rollout.multi_turn.sibling_threshold=$sibling_threshold \
     actor_rollout_ref.rollout.gpu_memory_utilization=0.9 \
     actor_rollout_ref.rollout.n=$n_resp_per_prompt \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.6 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
     actor_rollout_ref.rollout.val_kwargs.n=$n_resp_per_prompt_val \
-    +tree_max_batch_size=$tree_max_batch_size \
-    +tree_save_visualization=$tree_save_visualization \
-    +tree_visualization_dir=$tree_visualization_dir \
-    +tree_viz_max_trees=$tree_viz_max_trees \
     trainer.logger=['console','swanlab'] \
     trainer.project_name=$project_name \
     trainer.experiment_name=$experiment_name \
@@ -166,4 +168,3 @@ ray job submit --address="http://127.0.0.1:8265" \
     trainer.default_local_dir=$default_local_dir \
     trainer.test_freq=10 \
     trainer.total_epochs=1 $@
-
