@@ -1,13 +1,13 @@
 """
 Tree Retool Dataset - 为 tree search 定制的 retool 数据集
 """
-import sys
-import os
+# import sys
+# import os
 
 # 添加 retool 目录到路径
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'retool'))
+# sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'retool'))
 
-from retool import CustomRLHFDataset
+from retool.retool import CustomRLHFDataset
 
 
 class TreeRetoolDataset(CustomRLHFDataset):
