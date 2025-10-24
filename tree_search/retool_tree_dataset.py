@@ -15,14 +15,15 @@ class TreeRetoolDataset(CustomRLHFDataset):
     
     def map_fn(self, row: dict, *, data_source: str = None):
         """Override to use tree_agent"""
-        data = super().map_fn(row, data_source=data_source)
+        data = CustomRLHFDataset.map_fn(self, row, data_source=data_source)
         # 关键：使用 tree_agent 而非 tool_agent
         data["agent_name"] = "tree_agent"
         return data
     
     def map_fn2(self, row: dict):
         """Override to use tree_agent"""
-        data = super().map_fn2(row)
+        # 显式调用父类方法而非使用 super()，避免多进程序列化问题
+        data = CustomRLHFDataset.map_fn2(self, row)
         # 关键：使用 tree_agent 而非 tool_agent
         data["agent_name"] = "tree_agent"
         return data
