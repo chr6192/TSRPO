@@ -6,6 +6,8 @@ set -x
 # export CUDA_HOME=$(dirname $(dirname $(which nvcc))) 2>/dev/null || export CUDA_HOME=/usr/local/cuda
 
 # ================= data/model/tool =================
+CURRENT_DATE=$(date +"%m%d-%H%M")
+
 DATA_ROOT=$(pwd)
 HDFS_ROOT="$(dirname ${DATA_ROOT})"
 
@@ -28,8 +30,8 @@ test_files="['$aime_2024']"
 
 # swanlab
 project_name=retool
-experiment_name=qwen3-8b_dapo
-default_local_dir=$HDFS_ROOT/checkpoint/$project_name-$experiment_name
+experiment_name=qwen3-8b_dapo_$CURRENT_DATE
+default_local_dir=$HDFS_ROOT/checkpoint/$project_name/$experiment_name
 
 # ================= algorithm =================
 adv_estimator=grpo
@@ -44,12 +46,12 @@ clip_ratio_high=0.28
 
 max_turns=8
 max_prompt_length=2048
-max_response_length=16384
+max_response_length=8192
 actor_lr=1e-6
 
 train_batch_size=64
 ppo_mini_batch_size=16
-n_resp_per_prompt=16
+n_resp_per_prompt=6
 n_resp_per_prompt_val=30
 # ================= perfomance =================
 infer_tp=4 # vllm
