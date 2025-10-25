@@ -99,7 +99,7 @@ ray start --head --node-ip-address 127.0.0.1 --num-gpus $GPUS
 ray job submit --address="http://127.0.0.1:8265" \
     --runtime-env="$CONFIG_PATH/runtime_env.yaml" \
     -- \
-    python3 -m verl.trainer.main_ppo \
+    python3 -m tree_search.main_tree_ppo \
     algorithm.adv_estimator=$adv_estimator \
     algorithm.use_kl_in_reward=$use_kl_in_reward \
     algorithm.kl_ctrl.kl_coef=$kl_coef \
