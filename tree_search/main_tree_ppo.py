@@ -12,11 +12,11 @@ Usage:
 import tree_search  # noqa: F401
 
 # Import and delegate to verl's main_ppo
-from verl.trainer.main_ppo import main, hydra_main
+from verl.trainer.main_ppo import main
 
 # Re-export for direct execution
-__all__ = ['main', 'hydra_main']
+__all__ = ['main']
 
 if __name__ == "__main__":
-    hydra_main()
+    main()
 
