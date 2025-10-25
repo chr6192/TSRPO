@@ -10,7 +10,7 @@ excludes:
   - "dataset/**"
   - "checkpoint/**"
 py_modules:
-  - tree_search_init  # Import this in all Ray workers to apply config patching
+  - ./tree_search_init.py  # Import this in all Ray workers to apply config patching
 env_vars:
   TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
   CUDA_DEVICE_MAX_CONNECTIONS: "1"
