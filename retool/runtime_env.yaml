@@ -9,8 +9,6 @@ excludes:
   - "*.whl"
   - "dataset/**"
   - "checkpoint/**"
-py_modules:
-  - ./tree_search_init.py  # Import this in all Ray workers to apply config patching
 env_vars:
   TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
   CUDA_DEVICE_MAX_CONNECTIONS: "1"
@@ -19,4 +17,5 @@ env_vars:
   PATH: "/usr/local/cuda/bin:$PATH"
   LD_LIBRARY_PATH: "/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
   # export CUDA_HOME=$(dirname $(dirname $(which nvcc))) 2>/dev/null || export CUDA_HOME=/usr/local/cuda
+  # Note: sitecustomize.py in working_dir will be auto-imported by Python
 
