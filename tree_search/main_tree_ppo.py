@@ -7,9 +7,9 @@ TreeConfigManager.
 
 Usage:
     python -m tree_search.main_tree_ppo \
-        tree_search.enabled=true \
-        tree_search.n_branches=3 \
-        tree_search.max_tree_depth=3 \
+        +tree_search.enabled=true \
+        +tree_search.n_branches=3 \
+        +tree_search.max_tree_depth=3 \
         [other verl arguments...]
 """
 
@@ -18,8 +18,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from tree_search import TreeConfigManager
 
-
-@hydra.main(config_path=None, config_name=None, version_base=None)
+@hydra.main(config_path="../verl/verl/trainer/config", config_name="ppo_trainer", version_base=None)
 def main(config: DictConfig):
     """
     Main entry point with tree search configuration initialization
