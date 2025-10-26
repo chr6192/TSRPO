@@ -75,7 +75,7 @@ class TreeAgentLoop(AgentLoopBase):
     """
     
     @classmethod
-    def init_class(cls, config, tokenizer, **kwargs):
+    def init_class(cls, config, tokenizer, processor, **kwargs):
         if cls._class_initialized:
             return
         cls._class_initialized = True
@@ -83,6 +83,7 @@ class TreeAgentLoop(AgentLoopBase):
         
         # Initialize tools
         cls.tokenizer = tokenizer
+        cls.processor = processor
         cls.max_user_turns = config.actor_rollout_ref.rollout.multi_turn.max_user_turns
         cls.max_assistant_turns = config.actor_rollout_ref.rollout.multi_turn.max_assistant_turns
         cls.max_parallel_calls = config.actor_rollout_ref.rollout.multi_turn.max_parallel_calls
@@ -108,15 +109,24 @@ class TreeAgentLoop(AgentLoopBase):
         print(f"TreeAgentLoop initialized: n_branches={cls.n_branches}, max_depth={cls.max_tree_depth}, mode={cls.tree_mode}")
     
     @rollout_trace_op
-    async def run(self, messages: list[dict[str, Any]], sampling_params: dict[str, Any]) -> dict[str, Any]:
+    async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         """
         Run tree search sampling.
         
+        Args:
+            sampling_params: Sampling parameters for generation
+            **kwargs: Additional arguments including:
+                - raw_prompt: list of chat messages
+                - tools_kwargs: tool-specific kwargs (optional)
+                - multi_modal_data: multi-modal data (optional)
+        
         Returns:
-            dict with:
-                - trajectories: list[AgentLoopOutput] - all leaf trajectories
-                - tree_structure: dict - tree metadata for relative advantage computation
+            AgentLoopOutput with tree structure in extra_fields
         """
+        # Extract messages from kwargs (following standard agent loop pattern)
+        messages = list(kwargs["raw_prompt"])
+        self.tools_kwargs = kwargs.get("tools_kwargs", {})
+        
         metrics = {"total": {}}
         base_request_id = uuid4().hex
         
@@ -164,11 +174,18 @@ class TreeAgentLoop(AgentLoopBase):
         # Build tree structure for relative advantage computation
         tree_structure = self._build_tree_structure(all_leaves, root.node_id)
         
-        return {
+        # Return the first trajectory as the main output, but include all trajectories
+        # and tree structure in extra_fields for tree-aware processing
+        main_output = trajectories[0]
+        main_output.extra_fields = {
             "trajectories": trajectories,
             "tree_structure": tree_structure,
-            "metrics": metrics,
+            "tree_metrics": metrics,
+            "is_tree_output": True,
+            "num_leaves": len(all_leaves),
         }
+        
+        return main_output
     
     async def _expand_layer(
         self, 
@@ -319,7 +336,9 @@ class TreeAgentLoop(AgentLoopBase):
             tool_args = json.loads(tool_call.arguments)
             tool = self.tools[tool_name]
             
-            instance_id = await tool.create()
+            # Get tool-specific kwargs (following ToolAgentLoop pattern)
+            tool_specific_kwargs = self.tools_kwargs.get(tool_name, {})
+            instance_id, _ = await tool.create(create_kwargs=tool_specific_kwargs.get("create_kwargs", {}))
             tool_response, _, _ = await tool.execute(instance_id, tool_args)
         except Exception as e:
             logger.exception(f"Tool execution failed: {e}")
@@ -380,6 +399,8 @@ class TreeAgentLoop(AgentLoopBase):
             response_ids = []
             node.response_mask = []
         
+        # Pass metrics as dict (Pydantic will auto-convert to AgentLoopMetrics)
+        # This is consistent with SingleTurnAgentLoop and ToolAgentLoop
         return AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids[:self.response_length],
