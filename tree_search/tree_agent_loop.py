@@ -21,6 +21,8 @@ from verl.tools.utils.tool_registry import initialize_tools_from_config
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
 
+from tree_search.config import get_tree_config
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -93,10 +95,11 @@ class TreeAgentLoop(AgentLoopBase):
         cls.tool_schemas = [tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for tool in tool_list]
         cls.tool_parser = ToolParser.get_tool_parser(config.actor_rollout_ref.rollout.multi_turn.format, cls.tokenizer)
         
-        # Tree-specific parameters
-        cls.n_branches = config.actor_rollout_ref.rollout.multi_turn.get('n_branches', 2)
-        cls.max_tree_depth = config.actor_rollout_ref.rollout.multi_turn.get('max_tree_depth', 3)
-        cls.tree_mode = config.actor_rollout_ref.rollout.multi_turn.get('tree_mode', 'full')  # 'full' or 'best_only'
+        # Tree-specific parameters from TreeConfigManager
+        tree_config = get_tree_config()
+        cls.n_branches = tree_config.n_branches
+        cls.max_tree_depth = tree_config.max_tree_depth
+        cls.tree_mode = tree_config.tree_mode
         
         cls.prompt_length = config.actor_rollout_ref.rollout.prompt_length
         cls.response_length = config.actor_rollout_ref.rollout.response_length

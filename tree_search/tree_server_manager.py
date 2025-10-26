@@ -18,6 +18,8 @@ from omegaconf import DictConfig
 from verl.experimental.agent_loop.agent_loop import AsyncLLMServerManager
 from verl.utils.rollout_trace import rollout_trace_op
 
+from tree_search.config import get_tree_config
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -49,8 +51,6 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
         config: DictConfig, 
         server_handles: list[ray.actor.ActorHandle],
         max_cache_size: int = 10000,
-        max_load_threshold: int = 50,
-        sibling_threshold: int = 2,
     ):
         """
         Initialize tree-aware server manager.
@@ -59,8 +59,6 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
             config: Configuration
             server_handles: List of LLM server handles
             max_cache_size: Max LRU cache size
-            max_load_threshold: Max load before switching servers
-            sibling_threshold: Number of siblings before distributing
         """
         super().__init__(config, server_handles, max_cache_size)
         
@@ -68,13 +66,14 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
         self.tree_metadata = {}  # request_id -> TreeNodeMetadata
         self.parent_to_children = defaultdict(list)  # parent_id -> [child_ids]
         
-        # Scheduling parameters
-        self.max_load_threshold = max_load_threshold
-        self.sibling_threshold = sibling_threshold
+        # Scheduling parameters from TreeConfigManager
+        tree_config = get_tree_config()
+        self.max_load_threshold = tree_config.max_load_threshold
+        self.sibling_threshold = tree_config.sibling_threshold
         
         logger.info(
             f"TreeAwareLLMServerManager initialized with {len(server_handles)} servers, "
-            f"load_threshold={max_load_threshold}, sibling_threshold={sibling_threshold}"
+            f"load_threshold={self.max_load_threshold}, sibling_threshold={self.sibling_threshold}"
         )
     
     def register_tree_node(

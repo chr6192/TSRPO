@@ -2,10 +2,6 @@
 Tree Retool Dataset - 为 tree search 定制的 retool 数据集
 """
 
-# CRITICAL: Import tree_search first to apply config patching
-# This ensures the patching is applied in Ray workers before verl code runs
-import tree_search  # noqa: F401
-
 from retool import CustomRLHFDataset
 
 

@@ -73,20 +73,18 @@ class TreeAgentLoopWorker:
             self.tokenizer.chat_template = self.config.actor_rollout_ref.model.custom_chat_template
         
         # ========== 关键差异：使用 TreeAwareLLMServerManager ==========
-        multi_turn_config = config.actor_rollout_ref.rollout.multi_turn
-        n_branches = multi_turn_config.get('n_branches', 1)
+        from tree_search.config import get_tree_config
+        tree_config = get_tree_config()
         
-        if n_branches > 1:
-            logger.info(f"Using TreeAwareLLMServerManager with n_branches={n_branches}")
+        if tree_config.is_enabled():
+            logger.info(f"Using TreeAwareLLMServerManager with n_branches={tree_config.n_branches}")
             self.server_manager = TreeAwareLLMServerManager(
                 config=config,
                 server_handles=server_handles,
                 max_cache_size=10000,
-                max_load_threshold=multi_turn_config.get('max_load_threshold', 50),
-                sibling_threshold=multi_turn_config.get('sibling_threshold', 2),
             )
         else:
-            # 单分支时使用标准 manager
+            # 树搜索未启用时使用标准 manager
             from verl.experimental.agent_loop.agent_loop import AsyncLLMServerManager
             logger.info("Using standard AsyncLLMServerManager")
             self.server_manager = AsyncLLMServerManager(config, server_handles)
