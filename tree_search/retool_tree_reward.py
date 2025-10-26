@@ -1,11 +1,10 @@
 """
 Tree Retool Reward - 深度感知的 retool 奖励函数
 """
-# import sys
-# import os
 
-# # 添加 retool 目录到路径
-# sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'retool'))
+# CRITICAL: Import tree_search first to apply config patching
+# This ensures the patching is applied in Ray workers before verl code runs
+import tree_search  # noqa: F401
 
 from retool import compute_score as retool_compute_score
 
