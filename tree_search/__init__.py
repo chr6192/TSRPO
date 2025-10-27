@@ -17,7 +17,8 @@ from .config import (
 
 # ========== Core Components ==========
 from .tree_agent_loop import TreeAgentLoop
-from .tree_server_manager import TreeAwareLLMServerManager
+from .tree_rollout_worker import TreeAgentLoopWorker
+from .tree_rollout_manager import TreeAgentLoopManager
 from .tree_advantage import (
     compute_tree_aware_advantage,
     compute_tree_grpo_advantage,
@@ -39,9 +40,6 @@ from .tree_visualization import (
 from .retool_tree_dataset import TreeRetoolDataset
 from .retool_tree_reward import compute_tree_score
 
-# TreeAgentLoop is registered via @register("tree_agent") decorator
-_ = [TreeAgentLoop]
-
 
 # ========== Public API ==========
 __all__ = [
@@ -51,7 +49,8 @@ __all__ = [
     "get_tree_config",
     # Core components
     "TreeAgentLoop",
-    "TreeAwareLLMServerManager",
+    "TreeAgentLoopWorker",
+    "TreeAgentLoopManager",
     # Advantage computation
     "compute_tree_aware_advantage",
     "compute_tree_grpo_advantage",

@@ -31,8 +31,13 @@ def main(config: DictConfig):
         tree_config_dict = OmegaConf.to_container(config.tree_search, resolve=True)
         TreeConfigManager.initialize(tree_config_dict)
     else:
-        # Initialize with default (disabled) config
         TreeConfigManager.initialize()
+    
+    # Monkey patch AgentLoopManager to use TreeAgentLoopManager
+    # This allows TreeAgentLoop to be registered in Ray worker processes
+    import verl.experimental.agent_loop
+    from tree_search.tree_rollout_manager import TreeAgentLoopManager
+    verl.experimental.agent_loop.AgentLoopManager = TreeAgentLoopManager
     
     # Import and run verl's standard PPO trainer
     from verl.trainer.main_ppo import run_ppo
