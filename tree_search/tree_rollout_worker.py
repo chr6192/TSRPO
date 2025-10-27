@@ -18,11 +18,12 @@ from verl.experimental.agent_loop.agent_loop import (
     _agent_loop_registry,
     _DummyConfig,
     _InternalAgentLoopOutput,
+    get_trajectory_info,
 )
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.fs import copy_to_local
 from verl.utils.model import compute_position_id_with_mask
-from verl.utils.rollout_trace import RolloutTraceConfig, get_trajectory_info, rollout_trace_attr
+from verl.utils.rollout_trace import RolloutTraceConfig, rollout_trace_attr
 
 
 @ray.remote

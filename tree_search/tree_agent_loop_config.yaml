@@ -1,0 +1,6 @@
+# Tree Agent Loop Configuration
+# This file registers TreeAgentLoop with verl's agent loop system
+
+- name: tree_agent
+  _target_: tree_search.tree_agent_loop.TreeAgentLoop
+
