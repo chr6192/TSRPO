@@ -1,9 +1,8 @@
 """
-Main Tree PPO Trainer - Wrapper for verl.trainer.main_ppo with tree search support
+Main Tree PPO Trainer - Custom PPO training with tree search support
 
-This module initializes the tree search configuration system, then delegates to verl's
-standard PPO trainer. Tree search parameters are managed independently through
-TreeConfigManager.
+This module provides a complete tree search training pipeline without patching.
+Uses TreePPOTrainer (inherits RayPPOTrainer) for tree-aware training.
 
 Usage:
     python -m tree_search.main_tree_ppo \
@@ -13,17 +12,132 @@ Usage:
         [other verl arguments...]
 """
 
+import os
+import importlib.util
+import ray
+from pprint import pprint
+
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
-import os
-import importlib.util
 from tree_search import TreeConfigManager
+
+
+def run_tree_ppo(config: DictConfig):
+    """
+    Run tree-aware PPO training.
+    
+    Similar to verl.trainer.main_ppo.run_ppo but uses TreePPOTrainer.
+    No patching required - uses inheritance and composition.
+    """
+    # Initialize Ray if not already initialized
+    if not ray.is_initialized():
+        from verl.trainer.main_ppo import get_ppo_ray_runtime_env
+        
+        default_runtime_env = get_ppo_ray_runtime_env()
+        ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
+        runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
+        runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
+        
+        print(f"[TreePPO] Initializing Ray with kwargs: {ray_init_kwargs}")
+        ray.init(**OmegaConf.to_container(ray_init_kwargs))
+    
+    # Create remote TaskRunner for tree PPO
+    @ray.remote(num_cpus=1)
+    class TreeTaskRunner:
+        """Task runner for tree-aware PPO training."""
+        
+        def run(self, config):
+            """Execute tree PPO training workflow."""
+            from verl.trainer.main_ppo import get_role_worker_mapping, RayResourcePoolManager
+            from verl.utils import hf_tokenizer, hf_processor
+            from verl.utils.fs import copy_to_local
+            from verl.trainer.ppo.reward import load_reward_manager
+            from verl.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, collate_fn
+            from verl.workers import RayWorkerGroup
+            
+            # Import TreePPOTrainer
+            from tree_search.tree_ppo_trainer import TreePPOTrainer
+            
+            print("[TreeTaskRunner] Starting tree-aware PPO training")
+            pprint(OmegaConf.to_container(config, resolve=True))
+            
+            # Get role worker mapping
+            role_worker_mapping = get_role_worker_mapping(config)
+            
+            # Determine Ray worker group class
+            if config.trainer.get("ray_worker_group_cls") == "vllm":
+                from verl.workers.shm import RayWorkerGroupWithSHM as ray_worker_group_cls
+            else:
+                ray_worker_group_cls = RayWorkerGroup
+            
+            # Copy model to local and load tokenizer/processor
+            local_path = copy_to_local(
+                config.actor_rollout_ref.model.path,
+                use_shm=config.actor_rollout_ref.model.get("use_shm", False)
+            )
+            
+            trust_remote_code = config.data.get("trust_remote_code", False)
+            tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+            processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
+            
+            # Load reward managers
+            reward_fn = load_reward_manager(
+                config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
+            )
+            val_reward_fn = load_reward_manager(
+                config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
+            )
+            
+            # Initialize resource pool manager
+            resource_pool_manager = RayResourcePoolManager(config)
+            
+            # Create datasets
+            train_dataset = create_rl_dataset(
+                config.data.train_files, config.data, tokenizer, processor, is_train=True
+            )
+            val_dataset = create_rl_dataset(
+                config.data.val_files, config.data, tokenizer, processor, is_train=False
+            )
+            train_sampler = create_rl_sampler(config.data, train_dataset)
+            
+            # Create TreePPOTrainer (inherits RayPPOTrainer)
+            print("[TreeTaskRunner] Creating TreePPOTrainer...")
+            trainer = TreePPOTrainer(
+                config=config,
+                tokenizer=tokenizer,
+                processor=processor,
+                role_worker_mapping=role_worker_mapping,
+                resource_pool_manager=resource_pool_manager,
+                ray_worker_group_cls=ray_worker_group_cls,
+                reward_fn=reward_fn,
+                val_reward_fn=val_reward_fn,
+                train_dataset=train_dataset,
+                val_dataset=val_dataset,
+                collate_fn=collate_fn,
+                train_sampler=train_sampler,
+            )
+            
+            # Initialize workers (this will set up TreeAgentLoopManager)
+            print("[TreeTaskRunner] Initializing workers...")
+            trainer.init_workers()
+            
+            # Start training
+            print("[TreeTaskRunner] Starting training loop...")
+            trainer.fit()
+            
+            print("[TreeTaskRunner] Training completed")
+    
+    # Create and run task runner
+    runner = TreeTaskRunner.remote()
+    ray.get(runner.run.remote(config))
+
 
 @hydra.main(config_path="../verl/verl/trainer/config", config_name="ppo_trainer", version_base=None)
 def main(config: DictConfig):
     """
-    Main entry point with tree search configuration initialization
+    Main entry point with tree search configuration initialization.
     
     Args:
         config: Hydra configuration containing both verl and tree_search configs
@@ -57,18 +171,12 @@ def main(config: DictConfig):
     
     config.actor_rollout_ref.rollout.agent.agent_loop_config_path = tree_agent_config_path
     
-    # Patch AgentLoopManager to use TreeAgentLoopManager
-    # This is NECESSARY to enable:
-    # 1. TreeAwareLLMServerManager for intelligent server scheduling
-    # 2. Tree output expansion (N trajectories -> N samples)
-    import verl.experimental.agent_loop
-    from tree_search.tree_rollout_manager import TreeAgentLoopManager
-    verl.experimental.agent_loop.AgentLoopManager = TreeAgentLoopManager
-    print(f"[Tree Search] Patched AgentLoopManager with TreeAgentLoopManager")
+    # NO PATCHING REQUIRED!
+    # TreePPOTrainer.init_workers() will create TreeAgentLoopManager directly
+    print("[Tree Search] No patching required - using TreePPOTrainer with inheritance")
     
-    # Import and run verl's standard PPO trainer
-    from verl.trainer.main_ppo import run_ppo
-    run_ppo(config)
+    # Run tree-aware PPO training
+    run_tree_ppo(config)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ sibling trajectories and other tree-based optimizations.
 """
 import logging
 import os
-from typing import Optional
+from typing import Optional, Any
 
 import torch
 
@@ -216,10 +216,10 @@ def compute_tree_grpo_advantage(
 
 def compute_tree_aware_advantage(
     data: DataProto,
+    advantage_mode: str = "grpo",
     gamma: float = 1.0,
     lam: float = 1.0,
-    mode: str = "standard",
-    **kwargs
+    config: Optional[Any] = None,
 ) -> DataProto:
     """
     Compute advantages with tree-aware methods.
@@ -229,19 +229,27 @@ def compute_tree_aware_advantage(
     
     Args:
         data: DataProto with tree search samples
-        gamma: Discount factor
-        lam: GAE lambda
-        mode: Advantage computation mode:
+        advantage_mode: Mode for advantage computation:
             - "standard": Standard GAE (ignores tree structure)
             - "relative": Relative advantages among siblings
             - "pruned": With trajectory pruning
             - "hybrid": Combination of relative + pruning
-            - "grpo": GRPO-style group relative advantage
-        **kwargs: Additional arguments for specific modes
+            - "grpo": GRPO-style group relative advantage (default)
+        gamma: Discount factor
+        lam: GAE lambda
+        config: Algorithm config (optional, for extracting additional params)
         
     Returns:
         DataProto with computed advantages and returns
     """
+    # Extract kwargs from config if provided
+    kwargs = {}
+    if config:
+        kwargs["norm_adv_by_std_in_grpo"] = config.get("norm_adv_by_std_in_grpo", True)
+        kwargs["prune_ratio"] = config.get("prune_ratio", 0.5)
+        kwargs["temperature"] = config.get("temperature", 1.0)
+    
+    mode = advantage_mode
     # Check if this is a tree search batch
     is_tree_batch = is_tree_search_batch(data)
     

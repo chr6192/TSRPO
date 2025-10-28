@@ -128,8 +128,10 @@ class TreeAgentLoopWorker:
             tasks.append(asyncio.create_task(self._run_agent_loop(sampling_params, trajectory_info[i], **kwargs)))
         outputs = await asyncio.gather(*tasks)
         
-        # Expand tree outputs
+        # Expand tree outputs and ensure proper uid propagation
         expanded_outputs = []
+        original_sample_indices = []  # Track which original sample each trajectory came from
+        
         for sample_idx, output in enumerate(outputs):
             is_tree_output = output.extra_fields.get("is_tree_output", False)
             
@@ -138,48 +140,70 @@ class TreeAgentLoopWorker:
                 trajectories = output.extra_fields.get("trajectories", [])
                 tree_structure = output.extra_fields.get("tree_structure", {})
                 
-                # Note: trajectories are AgentLoopOutput, need to convert to _InternalAgentLoopOutput
-                # But they've already been through padding in _run_agent_loop
-                # Actually, the output itself IS already _InternalAgentLoopOutput (first trajectory)
-                # We need to re-call _run_agent_loop for each trajectory? No, that doesn't make sense.
+                print(f"[TreeAgentLoopWorker] Sample {sample_idx}: expanding {len(trajectories)} trajectories")
                 
-                # The issue: TreeAgentLoop.run() returns AgentLoopOutput with extra_fields containing
-                # more AgentLoopOutputs. But _run_agent_loop converts AgentLoopOutput to 
-                # _InternalAgentLoopOutput with padding.
-                
-                # Solution: We need to manually pad each trajectory
+                # Pad each trajectory and propagate metadata
                 for traj_idx, traj in enumerate(trajectories):
                     # Each traj is an AgentLoopOutput with list[int]
                     # We need to convert it to _InternalAgentLoopOutput with padding
-                    padded_traj = self._pad_trajectory(traj, sample_idx, traj_idx, tree_structure)
+                    padded_traj = self._pad_trajectory(
+                        traj, sample_idx, traj_idx, tree_structure
+                    )
+                    
+                    # Store tree metadata in extra_fields for each trajectory
+                    padded_traj.extra_fields["tree_structure"] = tree_structure
+                    padded_traj.extra_fields["original_sample_idx"] = sample_idx
+                    padded_traj.extra_fields["trajectory_idx"] = traj_idx
+                    padded_traj.extra_fields["n_tree_trajectories"] = len(trajectories)
+                    
                     expanded_outputs.append(padded_traj)
+                    original_sample_indices.append(sample_idx)
             else:
                 # Standard output, add as-is
                 expanded_outputs.append(output)
+                original_sample_indices.append(sample_idx)
         
         # Now call parent's _postprocess with expanded outputs
         data = self._postprocess(expanded_outputs)
         
+        # Propagate uid from original samples to all tree trajectories
+        # This ensures that all trajectories from the same tree share the same uid
+        if "uid" in batch.non_tensor_batch:
+            original_uids = batch.non_tensor_batch["uid"]
+            expanded_uids = []
+            
+            for orig_idx in original_sample_indices:
+                expanded_uids.append(original_uids[orig_idx])
+            
+            data.non_tensor_batch["uid"] = np.array(expanded_uids, dtype=object)
+            print(f"[TreeAgentLoopWorker] Propagated {len(original_uids)} uids to {len(expanded_uids)} trajectories")
+        
         # Add tree metadata to non_tensor_batch
-        tree_metadata_list = []
-        is_tree_search_flags = []
-        sample_to_tree_map = []
+        tree_structures = []
+        is_tree_flags = []
+        original_indices = []
+        trajectory_indices = []
         
         for output in expanded_outputs:
-            tree_metadata = output.extra_fields.get("tree_metadata")
-            if tree_metadata:
-                tree_metadata_list.append(tree_metadata)
-                is_tree_search_flags.append(True)
-                sample_to_tree_map.append(output.extra_fields.get("tree_sample_idx", -1))
+            tree_struct = output.extra_fields.get("tree_structure")
+            if tree_struct:
+                tree_structures.append(tree_struct)
+                is_tree_flags.append(True)
+                original_indices.append(output.extra_fields.get("original_sample_idx", -1))
+                trajectory_indices.append(output.extra_fields.get("trajectory_idx", -1))
             else:
-                tree_metadata_list.append({})
-                is_tree_search_flags.append(False)
-                sample_to_tree_map.append(-1)
+                tree_structures.append({})
+                is_tree_flags.append(False)
+                original_indices.append(-1)
+                trajectory_indices.append(-1)
         
-        if any(is_tree_search_flags):
-            data.non_tensor_batch["__tree_metadata__"] = np.array(tree_metadata_list, dtype=object)
-            data.non_tensor_batch["__is_tree_search__"] = np.array(is_tree_search_flags, dtype=bool)
-            data.non_tensor_batch["__sample_to_tree_map__"] = np.array(sample_to_tree_map, dtype=np.int32)
+        if any(is_tree_flags):
+            data.non_tensor_batch["tree_structure"] = np.array(tree_structures, dtype=object)
+            data.non_tensor_batch["is_tree_search"] = np.array(is_tree_flags, dtype=bool)
+            data.non_tensor_batch["original_sample_idx"] = np.array(original_indices, dtype=np.int32)
+            data.non_tensor_batch["trajectory_idx"] = np.array(trajectory_indices, dtype=np.int32)
+            
+            print(f"[TreeAgentLoopWorker] Added tree metadata for {sum(is_tree_flags)} tree trajectories")
         
         return data
     
