@@ -10,6 +10,10 @@ set -x
 # 3. 使用 tree-aware advantage 计算
 # 4. 添加 batch size 管理和深度感知 reward shaping
 
+# ================= Logging 设置 =================
+# 控制 verl 日志级别：DEBUG, INFO, WARN, ERROR
+export VERL_LOGGING_LEVEL=DEBUG
+
 # ================= data/model/tool =================
 CURRENT_DATE=$(date +"%m%d-%H%M")
 

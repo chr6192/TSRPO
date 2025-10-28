@@ -164,9 +164,21 @@ class TreeAgentLoop(AgentLoopBase):
         
         if not all_leaves:
             # Fallback: root is the only trajectory
-            logger.info(f"[TreeAgentLoop] WARNING: No leaves generated in tree expansion, using root as fallback")
-            logger.info(f"[TreeAgentLoop] Root node: depth={root.depth}, response_mask={len(root.response_mask)} tokens")
-            all_leaves = [root]
+            # CRITICAL: root has no response yet, we must generate one to satisfy AgentLoop contract
+            logger.warning(f"[TreeAgentLoop] No leaves generated in tree expansion!")
+            logger.warning(f"[TreeAgentLoop] Root node has {len(root.response_mask)} response tokens (should have at least 1)")
+            logger.warning(f"[TreeAgentLoop] Generating emergency response from root to satisfy AgentLoop contract")
+            
+            # Generate at least one response from root to avoid empty response_ids
+            try:
+                child = await self._expand_branch(root, 0, sampling_params, {"parent_node": root, "branch_idx": 0})
+                all_leaves = [child]
+                logger.info(f"[TreeAgentLoop] Emergency generation successful: {len(child.response_mask)} response tokens")
+            except Exception as e:
+                logger.error(f"[TreeAgentLoop] Emergency generation failed: {e}")
+                # Last resort: return root anyway and let it fail with clear error
+                logger.error(f"[TreeAgentLoop] Returning root with empty response - this will cause ValueError in padding")
+                all_leaves = [root]
         
         logger.info(f"[TreeAgentLoop] Tree search completed: {len(all_leaves)} leaf trajectories from {layer_idx} layers")
         
@@ -208,11 +220,18 @@ class TreeAgentLoop(AgentLoopBase):
         current_tree_config = get_tree_config()
         n_branches = current_tree_config.n_branches if current_tree_config.enabled else self.n_branches
         
+        logger.debug(f"[TreeAgentLoop._expand_layer] Expanding {len(nodes)} nodes with n_branches={n_branches}")
+        
         # Create expansion tasks for all nodes and their branches
+        terminated_nodes = 0
         for node in nodes:
             # Check termination conditions at node level
             if self._should_terminate_node(node):
                 node.is_terminal = True
+                terminated_nodes += 1
+                logger.debug(f"[TreeAgentLoop._expand_layer] Node {node.node_id} terminated: "
+                           f"response_mask={len(node.response_mask)}, "
+                           f"assistant_turns={node.assistant_turns}, user_turns={node.user_turns}")
                 continue
             
             # Create n_branches for this node
@@ -224,6 +243,8 @@ class TreeAgentLoop(AgentLoopBase):
                 task = self._expand_branch(node, branch_idx, sampling_params, task_info)
                 all_tasks.append(task)
         
+        logger.debug(f"[TreeAgentLoop._expand_layer] Created {len(all_tasks)} expansion tasks ({terminated_nodes} nodes terminated)")
+        
         # Execute all branches concurrently
         with simple_timer("concurrent_expansion", metrics["total"]):
             results = await asyncio.gather(*all_tasks, return_exceptions=True)
@@ -231,10 +252,12 @@ class TreeAgentLoop(AgentLoopBase):
         # Process results
         next_layer = []
         new_leaves = []
+        failed_expansions = 0
         
-        for result in results:
+        for idx, result in enumerate(results):
             if isinstance(result, Exception):
-                logger.error(f"Branch expansion failed: {result}")
+                failed_expansions += 1
+                logger.error(f"[TreeAgentLoop._expand_layer] Branch expansion {idx} failed: {type(result).__name__}: {result}")
                 continue
             
             child_node = result
@@ -242,6 +265,8 @@ class TreeAgentLoop(AgentLoopBase):
                 new_leaves.append(child_node)
             else:
                 next_layer.append(child_node)
+        
+        logger.debug(f"[TreeAgentLoop._expand_layer] Results: {len(next_layer)} continuing, {len(new_leaves)} terminal, {failed_expansions} failed")
         
         return next_layer, new_leaves
     
@@ -401,10 +426,12 @@ class TreeAgentLoop(AgentLoopBase):
             prompt_ids = node.prompt_ids[:prompt_len]
             response_ids = node.prompt_ids[prompt_len:]
         else:
-            # No response, entire thing is prompt (shouldn't happen in normal operation)
-            logger.info(f"[TreeAgentLoop] WARNING: Node {node.node_id} has empty response_mask, returning empty response")
-            logger.info(f"[TreeAgentLoop]   - depth={node.depth}, is_terminal={node.is_terminal}")
-            logger.info(f"[TreeAgentLoop]   - prompt_ids length={len(node.prompt_ids)}")
+            # No response - this violates AgentLoop contract and will cause errors downstream
+            logger.error(f"[TreeAgentLoop] ERROR: Node {node.node_id} has empty response_mask!")
+            logger.error(f"[TreeAgentLoop]   - depth={node.depth}, is_terminal={node.is_terminal}")
+            logger.error(f"[TreeAgentLoop]   - prompt_ids length={len(node.prompt_ids)}")
+            logger.error(f"[TreeAgentLoop]   - This indicates tree expansion completely failed")
+            logger.error(f"[TreeAgentLoop]   - Check _expand_branch for exceptions or termination issues")
             prompt_ids = node.prompt_ids
             response_ids = []
             node.response_mask = []
