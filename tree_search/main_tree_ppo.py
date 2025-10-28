@@ -13,6 +13,7 @@ Usage:
 """
 
 import os
+import socket
 import importlib.util
 import ray
 from pprint import pprint
@@ -27,8 +28,9 @@ def run_tree_ppo(config: DictConfig):
     """
     Run tree-aware PPO training.
     
-    Similar to verl.trainer.main_ppo.run_ppo but uses TreePPOTrainer.
-    No patching required - uses inheritance and composition.
+    Uses TreeTaskRunner (inherits from verl.trainer.main_ppo.TaskRunner) to:
+    1. Reuse all worker setup logic from verl
+    2. Only customize the trainer instantiation to use TreePPOTrainer
     """
     # Initialize Ray if not already initialized
     if not ray.is_initialized():
@@ -43,36 +45,58 @@ def run_tree_ppo(config: DictConfig):
         print(f"[TreePPO] Initializing Ray with kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
     
-    # Create remote TaskRunner for tree PPO
+    # Import TaskRunner from verl to inherit from it
+    from verl.trainer.main_ppo import TaskRunner as VerlTaskRunner
+    
+    # Create TreeTaskRunner by inheriting from verl's TaskRunner
     @ray.remote(num_cpus=1)
-    class TreeTaskRunner:
-        """Task runner for tree-aware PPO training."""
+    class TreeTaskRunner(VerlTaskRunner):
+        """Tree-aware task runner that inherits all verl worker setup logic.
+        
+        This class:
+        - Inherits all worker addition methods from verl.trainer.main_ppo.TaskRunner
+        - Only overrides the trainer instantiation to use TreePPOTrainer
+        - Follows verl's design pattern while adding tree search capabilities
+        """
         
         def run(self, config):
-            """Execute tree PPO training workflow."""
-            from verl.trainer.main_ppo import get_role_worker_mapping, RayResourcePoolManager
-            from verl.utils import hf_tokenizer, hf_processor
+            """Execute tree PPO training workflow.
+            
+            This method follows the same structure as the parent TaskRunner.run(),
+            but uses TreePPOTrainer instead of RayPPOTrainer.
+            """
+            from pprint import pprint
+            from omegaconf import OmegaConf
             from verl.utils.fs import copy_to_local
+            from verl.utils import hf_tokenizer, hf_processor
             from verl.trainer.ppo.reward import load_reward_manager
-            from verl.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler, collate_fn
-            from verl.workers import RayWorkerGroup
+            from verl.utils.config import validate_config
+            from verl.trainer.ppo.utils import need_reference_policy, need_critic
+            from verl.utils.dataset.rl_dataset import collate_fn
+            from verl.trainer.main_ppo import create_rl_dataset, create_rl_sampler
             
             # Import TreePPOTrainer
             from tree_search.tree_ppo_trainer import TreePPOTrainer
             
-            print("[TreeTaskRunner] Starting tree-aware PPO training")
+            print(f"[TreeTaskRunner] Starting tree-aware PPO training")
+            print(f"[TreeTaskRunner] Hostname: {os.gethostname()}, PID: {os.getpid()}")
             pprint(OmegaConf.to_container(config, resolve=True))
+            OmegaConf.resolve(config)
             
-            # Get role worker mapping
-            role_worker_mapping = get_role_worker_mapping(config)
+            # ===== Use inherited methods to set up workers (from verl TaskRunner) =====
+            actor_rollout_cls, ray_worker_group_cls = self.add_actor_rollout_worker(config)
+            self.add_critic_worker(config)
+            self.add_reward_model_worker(config)
+            self.add_ref_policy_worker(config, actor_rollout_cls)
             
-            # Determine Ray worker group class
-            if config.trainer.get("ray_worker_group_cls") == "vllm":
-                from verl.workers.shm import RayWorkerGroupWithSHM as ray_worker_group_cls
-            else:
-                ray_worker_group_cls = RayWorkerGroup
+            # Validate config
+            validate_config(
+                config=config,
+                use_reference_policy=need_reference_policy(self.role_worker_mapping),
+                use_critic=need_critic(config),
+            )
             
-            # Copy model to local and load tokenizer/processor
+            # Download checkpoint and load tokenizer/processor
             local_path = copy_to_local(
                 config.actor_rollout_ref.model.path,
                 use_shm=config.actor_rollout_ref.model.get("use_shm", False)
@@ -90,8 +114,8 @@ def run_tree_ppo(config: DictConfig):
                 config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
             )
             
-            # Initialize resource pool manager
-            resource_pool_manager = RayResourcePoolManager(config)
+            # Initialize resource pool manager (using inherited method)
+            resource_pool_manager = self.init_resource_pool_mgr(config)
             
             # Create datasets
             train_dataset = create_rl_dataset(
@@ -102,13 +126,13 @@ def run_tree_ppo(config: DictConfig):
             )
             train_sampler = create_rl_sampler(config.data, train_dataset)
             
-            # Create TreePPOTrainer (inherits RayPPOTrainer)
-            print("[TreeTaskRunner] Creating TreePPOTrainer...")
+            # ===== CUSTOMIZATION: Use TreePPOTrainer instead of RayPPOTrainer =====
+            print("[TreeTaskRunner] Creating TreePPOTrainer (inherits RayPPOTrainer)...")
             trainer = TreePPOTrainer(
                 config=config,
                 tokenizer=tokenizer,
                 processor=processor,
-                role_worker_mapping=role_worker_mapping,
+                role_worker_mapping=self.role_worker_mapping,  # From parent class
                 resource_pool_manager=resource_pool_manager,
                 ray_worker_group_cls=ray_worker_group_cls,
                 reward_fn=reward_fn,
@@ -119,17 +143,17 @@ def run_tree_ppo(config: DictConfig):
                 train_sampler=train_sampler,
             )
             
-            # Initialize workers (this will set up TreeAgentLoopManager)
+            # Initialize workers and start training
             print("[TreeTaskRunner] Initializing workers...")
             trainer.init_workers()
             
-            # Start training
             print("[TreeTaskRunner] Starting training loop...")
             trainer.fit()
             
-            print("[TreeTaskRunner] Training completed")
+            print("[TreeTaskRunner] Training completed successfully!")
     
     # Create and run task runner
+    print("[TreePPO] Creating TreeTaskRunner (inherits from verl TaskRunner)...")
     runner = TreeTaskRunner.remote()
     ray.get(runner.run.remote(config))
 
