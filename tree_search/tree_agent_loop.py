@@ -79,7 +79,7 @@ class TreeAgentLoop(AgentLoopBase):
         if cls._class_initialized:
             return
         cls._class_initialized = True
-        print("Performing class-level TreeAgentLoop initialization")
+        logger.info("Performing class-level TreeAgentLoop initialization")
         
         # Initialize tools
         cls.tokenizer = tokenizer
@@ -106,7 +106,7 @@ class TreeAgentLoop(AgentLoopBase):
         cls.response_length = config.actor_rollout_ref.rollout.response_length
         cls.system_prompt = tokenizer.apply_chat_template([{}], add_generation_prompt=False, tokenize=True)
         
-        print(f"TreeAgentLoop initialized: n_branches={cls.n_branches}, max_depth={cls.max_tree_depth}, mode={cls.tree_mode}")
+        logger.info(f"TreeAgentLoop initialized: n_branches={cls.n_branches}, max_depth={cls.max_tree_depth}, mode={cls.tree_mode}")
     
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
@@ -164,9 +164,11 @@ class TreeAgentLoop(AgentLoopBase):
         
         if not all_leaves:
             # Fallback: root is the only trajectory
+            logger.info(f"[TreeAgentLoop] WARNING: No leaves generated in tree expansion, using root as fallback")
+            logger.info(f"[TreeAgentLoop] Root node: depth={root.depth}, response_mask={len(root.response_mask)} tokens")
             all_leaves = [root]
         
-        print(f"Tree search completed: {len(all_leaves)} leaf trajectories from {layer_idx} layers")
+        logger.info(f"[TreeAgentLoop] Tree search completed: {len(all_leaves)} leaf trajectories from {layer_idx} layers")
         
         # Convert leaves to AgentLoopOutput format
         trajectories = [self._node_to_output(leaf) for leaf in all_leaves]
@@ -399,7 +401,10 @@ class TreeAgentLoop(AgentLoopBase):
             prompt_ids = node.prompt_ids[:prompt_len]
             response_ids = node.prompt_ids[prompt_len:]
         else:
-            # No response, entire thing is prompt (shouldn't happen)
+            # No response, entire thing is prompt (shouldn't happen in normal operation)
+            logger.info(f"[TreeAgentLoop] WARNING: Node {node.node_id} has empty response_mask, returning empty response")
+            logger.info(f"[TreeAgentLoop]   - depth={node.depth}, is_terminal={node.is_terminal}")
+            logger.info(f"[TreeAgentLoop]   - prompt_ids length={len(node.prompt_ids)}")
             prompt_ids = node.prompt_ids
             response_ids = []
             node.response_mask = []

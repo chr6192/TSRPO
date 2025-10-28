@@ -357,7 +357,7 @@ class TreePPOTrainer(RayPPOTrainer):
         )
         from verl.utils.tracking import Tracking
         from verl.utils.debug import marked_timer
-        from verl.utils.model import compute_entropy
+        from verl.trainer.ppo.core_algos import agg_loss
         from omegaconf import OmegaConf
         from tqdm import tqdm
         from pprint import pprint
@@ -466,7 +466,8 @@ class TreePPOTrainer(RayPPOTrainer):
                         # Extract and log entropy
                         entropys = old_log_prob.batch["entropys"]
                         response_masks = batch.batch["response_mask"]
-                        entropy_value = compute_entropy(entropys, response_masks)
+                        loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+                        entropy_value = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
                         metrics["actor/entropy"] = entropy_value
                         
                         old_log_prob.batch.pop("entropys")

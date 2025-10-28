@@ -3,6 +3,7 @@ Tree Agent Loop Worker - Extends verl's AgentLoopWorker with tree-specific featu
 """
 import asyncio
 from typing import Any
+import logging
 
 import hydra
 import numpy as np
@@ -24,6 +25,10 @@ from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.fs import copy_to_local
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.rollout_trace import RolloutTraceConfig, rollout_trace_attr
+
+
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 @ray.remote
@@ -140,7 +145,7 @@ class TreeAgentLoopWorker:
                 trajectories = output.extra_fields.get("trajectories", [])
                 tree_structure = output.extra_fields.get("tree_structure", {})
                 
-                print(f"[TreeAgentLoopWorker] Sample {sample_idx}: expanding {len(trajectories)} trajectories")
+                logger.info(f"[TreeAgentLoopWorker] Sample {sample_idx}: expanding {len(trajectories)} trajectories")
                 
                 # Pad each trajectory and propagate metadata
                 for traj_idx, traj in enumerate(trajectories):
@@ -176,7 +181,7 @@ class TreeAgentLoopWorker:
                 expanded_uids.append(original_uids[orig_idx])
             
             data.non_tensor_batch["uid"] = np.array(expanded_uids, dtype=object)
-            print(f"[TreeAgentLoopWorker] Propagated {len(original_uids)} uids to {len(expanded_uids)} trajectories")
+            logger.info(f"[TreeAgentLoopWorker] Propagated {len(original_uids)} uids to {len(expanded_uids)} trajectories")
         
         # Add tree metadata to non_tensor_batch
         tree_structures = []
@@ -203,7 +208,7 @@ class TreeAgentLoopWorker:
             data.non_tensor_batch["original_sample_idx"] = np.array(original_indices, dtype=np.int32)
             data.non_tensor_batch["trajectory_idx"] = np.array(trajectory_indices, dtype=np.int32)
             
-            print(f"[TreeAgentLoopWorker] Added tree metadata for {sum(is_tree_flags)} tree trajectories")
+            logger.info(f"[TreeAgentLoopWorker] Added tree metadata for {sum(is_tree_flags)} tree trajectories")
         
         return data
     
@@ -237,7 +242,7 @@ class TreeAgentLoopWorker:
             )
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
 
-            # Pad prompt and response
+            # Pad prompt and response - with edge case handling for empty sequences
             self.tokenizer.padding_side = "left"
             prompt_output = self.tokenizer.pad(
                 {"input_ids": output.prompt_ids},
@@ -246,6 +251,17 @@ class TreeAgentLoopWorker:
                 return_tensors="pt",
                 return_attention_mask=True,
             )
+            # Handle empty or 1D tensor case
+            if not isinstance(prompt_output["input_ids"], torch.Tensor):
+                # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
+                logger.info(f"[TreeAgentLoopWorker] WARNING: tokenizer.pad returned list for prompt_ids (length={len(output.prompt_ids)})")
+                pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+                prompt_output["input_ids"] = torch.full(
+                    (self.config.actor_rollout_ref.rollout.prompt_length,), pad_token_id, dtype=torch.long
+                )
+                prompt_output["attention_mask"] = torch.zeros(
+                    (self.config.actor_rollout_ref.rollout.prompt_length,), dtype=torch.long
+                )
             if prompt_output["input_ids"].dim() == 1:
                 prompt_output["input_ids"] = prompt_output["input_ids"].unsqueeze(0)
                 prompt_output["attention_mask"] = prompt_output["attention_mask"].unsqueeze(0)
@@ -258,6 +274,17 @@ class TreeAgentLoopWorker:
                 return_tensors="pt",
                 return_attention_mask=True,
             )
+            # Handle empty or 1D tensor case
+            if not isinstance(response_output["input_ids"], torch.Tensor):
+                # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
+                logger.info(f"[TreeAgentLoopWorker] WARNING: tokenizer.pad returned list for response_ids (length={len(output.response_ids)})")
+                pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+                response_output["input_ids"] = torch.full(
+                    (self.config.actor_rollout_ref.rollout.response_length,), pad_token_id, dtype=torch.long
+                )
+                response_output["attention_mask"] = torch.zeros(
+                    (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+                )
             if response_output["input_ids"].dim() == 1:
                 response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)
                 response_output["attention_mask"] = response_output["attention_mask"].unsqueeze(0)
@@ -269,6 +296,13 @@ class TreeAgentLoopWorker:
                 return_tensors="pt",
                 return_attention_mask=False,
             )
+            # Handle empty or 1D tensor case
+            if not isinstance(response_mask_output["input_ids"], torch.Tensor):
+                # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
+                logger.info(f"[TreeAgentLoopWorker] WARNING: tokenizer.pad returned list for response_mask (length={len(output.response_mask)})")
+                response_mask_output["input_ids"] = torch.zeros(
+                    (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+                )
             if response_mask_output["input_ids"].dim() == 1:
                 response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
 
@@ -435,34 +469,81 @@ class TreeAgentLoopWorker:
         Convert AgentLoopOutput (from TreeAgentLoop) to _InternalAgentLoopOutput with padding.
         
         This mimics the padding logic in parent's _run_agent_loop.
+        Follows verl's original design: single sequence format with dim() check.
         """
-        # Simplified padding - use tokenizer to pad
+        # Pad prompt - follow verl's original format
+        self.tokenizer.padding_side = "left"
         prompt_output = self.tokenizer.pad(
-            {"input_ids": [traj.prompt_ids]},
+            {"input_ids": traj.prompt_ids},  # Single sequence, not batch
             padding="max_length",
             max_length=self.config.actor_rollout_ref.rollout.prompt_length,
             return_tensors="pt",
+            return_attention_mask=True,
         )
+        # Handle empty or 1D tensor case
+        if not isinstance(prompt_output["input_ids"], torch.Tensor):
+            # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
+            logger.info(f"[TreeAgentLoopWorker._pad_trajectory] WARNING: tokenizer.pad returned list for prompt_ids (length={len(traj.prompt_ids)})")
+            pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+            prompt_output["input_ids"] = torch.full(
+                (self.config.actor_rollout_ref.rollout.prompt_length,), pad_token_id, dtype=torch.long
+            )
+            prompt_output["attention_mask"] = torch.zeros(
+                (self.config.actor_rollout_ref.rollout.prompt_length,), dtype=torch.long
+            )
+        if prompt_output["input_ids"].dim() == 1:
+            prompt_output["input_ids"] = prompt_output["input_ids"].unsqueeze(0)
+            prompt_output["attention_mask"] = prompt_output["attention_mask"].unsqueeze(0)
         
+        # Pad response - follow verl's original format
+        self.tokenizer.padding_side = "right"
         response_output = self.tokenizer.pad(
-            {"input_ids": [traj.response_ids]},
+            {"input_ids": traj.response_ids},  # Single sequence, not batch
             padding="max_length",
             max_length=self.config.actor_rollout_ref.rollout.response_length,
             return_tensors="pt",
+            return_attention_mask=True,
         )
+        # Handle empty or 1D tensor case
+        if not isinstance(response_output["input_ids"], torch.Tensor):
+            # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
+            logger.info(f"[TreeAgentLoopWorker._pad_trajectory] WARNING: tokenizer.pad returned list for response_ids (length={len(traj.response_ids)})")
+            pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+            response_output["input_ids"] = torch.full(
+                (self.config.actor_rollout_ref.rollout.response_length,), pad_token_id, dtype=torch.long
+            )
+            response_output["attention_mask"] = torch.zeros(
+                (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+            )
+        if response_output["input_ids"].dim() == 1:
+            response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)
+            response_output["attention_mask"] = response_output["attention_mask"].unsqueeze(0)
         
-        # Pad response_mask
-        response_mask = traj.response_mask + [0] * (
-            self.config.actor_rollout_ref.rollout.response_length - len(traj.response_mask)
+        # Pad response_mask - follow verl's original format
+        response_mask_output = self.tokenizer.pad(
+            {"input_ids": traj.response_mask},  # Single sequence, not batch
+            padding="max_length",
+            max_length=self.config.actor_rollout_ref.rollout.response_length,
+            return_tensors="pt",
+            return_attention_mask=False,
         )
-        response_mask = torch.tensor([response_mask], dtype=torch.long)
+        # Handle empty or 1D tensor case
+        if not isinstance(response_mask_output["input_ids"], torch.Tensor):
+            # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
+            logger.info(f"[TreeAgentLoopWorker._pad_trajectory] WARNING: tokenizer.pad returned list for response_mask (length={len(traj.response_mask)})")
+            response_mask_output["input_ids"] = torch.zeros(
+                (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+            )
+        if response_mask_output["input_ids"].dim() == 1:
+            response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
         
-        # Concatenate prompt and response
-        input_ids = torch.cat([prompt_output["input_ids"], response_output["input_ids"]], dim=1)
+        # Build final tensors
+        response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
+        input_ids = torch.cat([prompt_output["input_ids"], response_output["input_ids"]], dim=1)
         
         # Position IDs
-        position_ids = torch.arange(input_ids.size(1)).unsqueeze(0)
+        position_ids = compute_position_id_with_mask(attention_mask)
         
         return _InternalAgentLoopOutput(
             prompt_ids=prompt_output["input_ids"],
