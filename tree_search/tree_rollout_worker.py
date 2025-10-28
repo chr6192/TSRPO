@@ -2,8 +2,9 @@
 Tree Agent Loop Worker - Extends verl's AgentLoopWorker with tree-specific features.
 """
 import asyncio
-from typing import Any
 import logging
+import os
+from typing import Any
 
 import hydra
 import numpy as np
@@ -251,16 +252,13 @@ class TreeAgentLoopWorker:
                 return_tensors="pt",
                 return_attention_mask=True,
             )
-            # Handle empty or 1D tensor case
+            # Handle edge case: tokenizer.pad should return tensor, not list
             if not isinstance(prompt_output["input_ids"], torch.Tensor):
-                # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
-                logger.info(f"[TreeAgentLoopWorker] WARNING: tokenizer.pad returned list for prompt_ids (length={len(output.prompt_ids)})")
-                pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
-                prompt_output["input_ids"] = torch.full(
-                    (self.config.actor_rollout_ref.rollout.prompt_length,), pad_token_id, dtype=torch.long
-                )
-                prompt_output["attention_mask"] = torch.zeros(
-                    (self.config.actor_rollout_ref.rollout.prompt_length,), dtype=torch.long
+                raise ValueError(
+                    f"tokenizer.pad returned {type(prompt_output['input_ids'])} instead of torch.Tensor "
+                    f"for prompt_ids (length={len(output.prompt_ids)}). "
+                    f"This likely indicates an issue with the AgentLoop output. "
+                    f"Check if TreeAgentLoop is generating valid prompt_ids."
                 )
             if prompt_output["input_ids"].dim() == 1:
                 prompt_output["input_ids"] = prompt_output["input_ids"].unsqueeze(0)
@@ -274,16 +272,13 @@ class TreeAgentLoopWorker:
                 return_tensors="pt",
                 return_attention_mask=True,
             )
-            # Handle empty or 1D tensor case
+            # Handle edge case: tokenizer.pad should return tensor, not list
             if not isinstance(response_output["input_ids"], torch.Tensor):
-                # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
-                logger.info(f"[TreeAgentLoopWorker] WARNING: tokenizer.pad returned list for response_ids (length={len(output.response_ids)})")
-                pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
-                response_output["input_ids"] = torch.full(
-                    (self.config.actor_rollout_ref.rollout.response_length,), pad_token_id, dtype=torch.long
-                )
-                response_output["attention_mask"] = torch.zeros(
-                    (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+                raise ValueError(
+                    f"tokenizer.pad returned {type(response_output['input_ids'])} instead of torch.Tensor "
+                    f"for response_ids (length={len(output.response_ids)}). "
+                    f"This likely indicates TreeAgentLoop generated empty or invalid response_ids. "
+                    f"Check if tree expansion is working correctly during validation."
                 )
             if response_output["input_ids"].dim() == 1:
                 response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)
@@ -296,12 +291,13 @@ class TreeAgentLoopWorker:
                 return_tensors="pt",
                 return_attention_mask=False,
             )
-            # Handle empty or 1D tensor case
+            # Handle edge case: tokenizer.pad should return tensor, not list
             if not isinstance(response_mask_output["input_ids"], torch.Tensor):
-                # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
-                logger.info(f"[TreeAgentLoopWorker] WARNING: tokenizer.pad returned list for response_mask (length={len(output.response_mask)})")
-                response_mask_output["input_ids"] = torch.zeros(
-                    (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+                raise ValueError(
+                    f"tokenizer.pad returned {type(response_mask_output['input_ids'])} instead of torch.Tensor "
+                    f"for response_mask (length={len(output.response_mask)}). "
+                    f"This likely indicates TreeAgentLoop generated empty response_mask. "
+                    f"Check if tree expansion failed or root node was used as fallback."
                 )
             if response_mask_output["input_ids"].dim() == 1:
                 response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
@@ -480,16 +476,13 @@ class TreeAgentLoopWorker:
             return_tensors="pt",
             return_attention_mask=True,
         )
-        # Handle empty or 1D tensor case
+        # Handle edge case: tokenizer.pad should return tensor, not list
         if not isinstance(prompt_output["input_ids"], torch.Tensor):
-            # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
-            logger.info(f"[TreeAgentLoopWorker._pad_trajectory] WARNING: tokenizer.pad returned list for prompt_ids (length={len(traj.prompt_ids)})")
-            pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
-            prompt_output["input_ids"] = torch.full(
-                (self.config.actor_rollout_ref.rollout.prompt_length,), pad_token_id, dtype=torch.long
-            )
-            prompt_output["attention_mask"] = torch.zeros(
-                (self.config.actor_rollout_ref.rollout.prompt_length,), dtype=torch.long
+            raise ValueError(
+                f"tokenizer.pad returned {type(prompt_output['input_ids'])} instead of torch.Tensor "
+                f"for trajectory prompt_ids (length={len(traj.prompt_ids)}). "
+                f"This indicates TreeAgentLoop._node_to_output generated invalid output. "
+                f"Check tree expansion logic and node-to-output conversion."
             )
         if prompt_output["input_ids"].dim() == 1:
             prompt_output["input_ids"] = prompt_output["input_ids"].unsqueeze(0)
@@ -504,16 +497,13 @@ class TreeAgentLoopWorker:
             return_tensors="pt",
             return_attention_mask=True,
         )
-        # Handle empty or 1D tensor case
+        # Handle edge case: tokenizer.pad should return tensor, not list
         if not isinstance(response_output["input_ids"], torch.Tensor):
-            # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
-            logger.info(f"[TreeAgentLoopWorker._pad_trajectory] WARNING: tokenizer.pad returned list for response_ids (length={len(traj.response_ids)})")
-            pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
-            response_output["input_ids"] = torch.full(
-                (self.config.actor_rollout_ref.rollout.response_length,), pad_token_id, dtype=torch.long
-            )
-            response_output["attention_mask"] = torch.zeros(
-                (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+            raise ValueError(
+                f"tokenizer.pad returned {type(response_output['input_ids'])} instead of torch.Tensor "
+                f"for trajectory response_ids (length={len(traj.response_ids)}). "
+                f"This indicates TreeAgentLoop returned empty response. "
+                f"Likely causes: tree expansion failed, or root node used as fallback with empty response_mask."
             )
         if response_output["input_ids"].dim() == 1:
             response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)
@@ -527,12 +517,13 @@ class TreeAgentLoopWorker:
             return_tensors="pt",
             return_attention_mask=False,
         )
-        # Handle empty or 1D tensor case
+        # Handle edge case: tokenizer.pad should return tensor, not list
         if not isinstance(response_mask_output["input_ids"], torch.Tensor):
-            # Edge case: tokenizer.pad returned list instead of tensor (e.g., empty input)
-            logger.info(f"[TreeAgentLoopWorker._pad_trajectory] WARNING: tokenizer.pad returned list for response_mask (length={len(traj.response_mask)})")
-            response_mask_output["input_ids"] = torch.zeros(
-                (self.config.actor_rollout_ref.rollout.response_length,), dtype=torch.long
+            raise ValueError(
+                f"tokenizer.pad returned {type(response_mask_output['input_ids'])} instead of torch.Tensor "
+                f"for trajectory response_mask (length={len(traj.response_mask)}). "
+                f"This indicates TreeAgentLoop returned empty response_mask. "
+                f"Check TreeAgentLoop._node_to_output: likely root node with empty response_mask."
             )
         if response_mask_output["input_ids"].dim() == 1:
             response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
