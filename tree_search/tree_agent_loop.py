@@ -201,6 +201,11 @@ class TreeAgentLoop(AgentLoopBase):
         """
         all_tasks = []
         
+        # Get current n_branches from tree config (supports dynamic updates)
+        # This allows validation to use n_branches=1 without creating a separate manager
+        current_tree_config = get_tree_config()
+        n_branches = current_tree_config.n_branches if current_tree_config.enabled else self.n_branches
+        
         # Create expansion tasks for all nodes and their branches
         for node in nodes:
             # Check termination conditions at node level
@@ -209,7 +214,7 @@ class TreeAgentLoop(AgentLoopBase):
                 continue
             
             # Create n_branches for this node
-            for branch_idx in range(self.n_branches):
+            for branch_idx in range(n_branches):
                 task_info = {
                     'parent_node': node,
                     'branch_idx': branch_idx,
@@ -446,9 +451,13 @@ class TreeAgentLoop(AgentLoopBase):
                 break
         
         # Build adjacency for relative advantage computation
+        # Get actual n_branches used (might be different if dynamically changed)
+        current_tree_config = get_tree_config()
+        actual_n_branches = current_tree_config.n_branches if current_tree_config.enabled else self.n_branches
+        
         tree_metadata = {
             "n_leaves": len(leaves),
-            "n_branches": self.n_branches,
+            "n_branches": actual_n_branches,
             "max_depth": max(leaf.depth for leaf in leaves) if leaves else 0,
             "leaf_ids": [leaf.node_id for leaf in leaves],
             "node_map": node_map,
