@@ -204,10 +204,12 @@ class TreeAgentLoopWorker:
                 trajectory_indices.append(-1)
         
         if any(is_tree_flags):
-            data.non_tensor_batch["tree_structure"] = np.array(tree_structures, dtype=object)
-            data.non_tensor_batch["is_tree_search"] = np.array(is_tree_flags, dtype=bool)
-            data.non_tensor_batch["original_sample_idx"] = np.array(original_indices, dtype=np.int32)
-            data.non_tensor_batch["trajectory_idx"] = np.array(trajectory_indices, dtype=np.int32)
+            # 统一使用 __tree_metadata__, __is_tree_search__, __sample_to_tree_map__ 键名
+            data.non_tensor_batch["__tree_metadata__"] = np.array(tree_structures, dtype=object)
+            data.non_tensor_batch["__is_tree_search__"] = np.array(is_tree_flags, dtype=bool)
+            # __sample_to_tree_map__ 格式：[(tree_idx, leaf_idx), ...]
+            sample_to_tree_map = list(zip(original_indices, trajectory_indices))
+            data.non_tensor_batch["__sample_to_tree_map__"] = np.array(sample_to_tree_map, dtype=object)
             
             logger.info(f"[TreeAgentLoopWorker] Added tree metadata for {sum(is_tree_flags)} tree trajectories")
         

@@ -62,7 +62,7 @@ max_tree_depth=2               # 树的最大深度（建议 2-3）
 tree_mode="full"                # 'full' 或 'best_only'（未实现）
 
 # Tree advantage 参数
-tree_advantage_mode="grpo"      # 'grpo' | 'relative' | 'standard'
+tree_advantage_mode="hierarchical_grpo"      # 'grpo' | 'relative' | 'standard'
 tree_temperature=1.0            # 用于 relative mode
 tree_prune_ratio=0.5            # 用于 pruned/hybrid mode（未启用）
 
@@ -72,7 +72,7 @@ tree_reward_shaping="normalize" # 'normalize' | 'penalty' | 'bonus' | null
 # Batch size 管理
 # 预期 batch size: train_batch_size * n_branches^max_tree_depth
 # 32 * 3^2 = 288 (可控)
-train_batch_size=4             # 减小以容纳树展开
+train_batch_size=16             # 减小以容纳树展开
 ppo_mini_batch_size=4
 n_resp_per_prompt=1             # 树搜索本身产生多个样本，无需重复采样
 n_resp_per_prompt_val=1
@@ -84,6 +84,7 @@ tree_max_batch_size=16         # 最大允许的 batch size
 tree_save_visualization=True
 tree_visualization_dir=$default_local_dir/tree_viz
 tree_viz_max_trees=5
+tree_viz_trigger="after_advantage"  # 'after_rollout' | 'after_reward' | 'after_advantage' | 'all'
 
 # SGLang prefix sharing 配置
 max_load_threshold=50           # Server 负载阈值
@@ -118,6 +119,7 @@ ray job submit --address="http://127.0.0.1:8265" \
     +tree_search.save_visualization=$tree_save_visualization \
     +tree_search.visualization_dir=$tree_visualization_dir \
     +tree_search.viz_max_trees=$tree_viz_max_trees \
+    +tree_search.viz_trigger=$tree_viz_trigger \
     algorithm.adv_estimator=$adv_estimator \
     algorithm.use_kl_in_reward=$use_kl_in_reward \
     algorithm.kl_ctrl.kl_coef=$kl_coef \

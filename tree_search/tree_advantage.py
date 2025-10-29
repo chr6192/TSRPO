@@ -21,123 +21,59 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-def compute_tree_relative_advantage(
-    data: DataProto,
-    sibling_groups: list[list[int]],
-    base_advantages: Optional[torch.Tensor] = None,
-    temperature: float = 1.0,
-) -> torch.Tensor:
-    """
-    Compute relative advantages among sibling trajectories.
+class _AdvantageAssignmentMonitor:
+    """Simple monitor for tracking advantage assignment statistics."""
     
-    For each group of siblings (trajectories sharing the same parent),
-    compute advantages relative to the sibling average. This encourages
-    exploration and helps the model learn to distinguish between different
-    branches at the same decision point.
-    
-    Args:
-        data: DataProto with tree search samples
-        sibling_groups: List of sibling groups (each group is list of indices)
-        base_advantages: Pre-computed base advantages (e.g., from GAE).
-                        If None, uses returns from token_level_rewards.
-        temperature: Temperature for relative advantage scaling
+    def __init__(self):
+        self.total_leaves = 0
+        self.truncated_leaves = 0
+        self.skipped_trees = 0
+        self.truncation_details = []
         
-    Returns:
-        Relative advantages tensor of shape [batch_size, response_length]
-    """
-    if base_advantages is None:
-        # Use cumulative rewards as base
-        base_advantages = data.batch["token_level_rewards"].cumsum(dim=-1)
+    def record_truncation(self, tree_idx: int, leaf_idx: int, global_idx: int, 
+                         original_len: int, actual_len: int):
+        self.truncated_leaves += 1
+        self.truncation_details.append({
+            "tree": tree_idx, "leaf": leaf_idx, "global": global_idx,
+            "original": original_len, "actual": actual_len, 
+            "ratio": actual_len / max(original_len, 1)
+        })
     
-    batch_size = base_advantages.shape[0]
-    response_length = base_advantages.shape[1]
+    def record_skipped_tree(self):
+        self.skipped_trees += 1
     
-    # Initialize relative advantages with base values
-    relative_advantages = base_advantages.clone()
-    
-    # For each sibling group, compute relative advantage
-    for sibling_indices in sibling_groups:
-        if len(sibling_indices) <= 1:
-            # Single trajectory, no siblings to compare
-            continue
+    def get_summary(self) -> str:
+        if self.total_leaves == 0:
+            return "[No leaves processed]"
         
-        # Extract advantages for this sibling group
-        sibling_advs = base_advantages[sibling_indices]  # [n_siblings, response_length]
+        truncated_pct = self.truncated_leaves / self.total_leaves * 100
+        valid_leaves = self.total_leaves - self.truncated_leaves
         
-        # Compute sibling mean
-        sibling_mean = sibling_advs.mean(dim=0, keepdim=True)  # [1, response_length]
+        summary = (
+            f"total={self.total_leaves}, truncated={self.truncated_leaves} ({truncated_pct:.1f}%), "
+            f"valid={valid_leaves}, skipped_trees={self.skipped_trees}"
+        )
         
-        # Compute relative advantage
-        for idx in sibling_indices:
-            relative_advantages[idx] = (base_advantages[idx] - sibling_mean.squeeze(0)) / temperature
+        return summary
     
-    # Apply response mask
-    response_mask = data.batch["response_mask"]
-    relative_advantages = masked_whiten(relative_advantages, response_mask)
-    
-    return relative_advantages
-
-
-def compute_tree_pruned_advantage(
-    data: DataProto,
-    sibling_groups: list[list[int]],
-    base_advantages: torch.Tensor,
-    prune_ratio: float = 0.5,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Compute advantages with trajectory pruning.
-    
-    For each sibling group, keep only the top-k trajectories based on
-    cumulative return. This focuses learning on promising branches.
-    
-    Args:
-        data: DataProto with tree search samples
-        sibling_groups: List of sibling groups
-        base_advantages: Base advantages
-        prune_ratio: Ratio of trajectories to keep (0.5 = keep top 50%)
+    def log_warnings(self, logger_obj):
+        """Log warnings for significant issues."""
+        if not self.truncated_leaves:
+            return
         
-    Returns:
-        (pruned_advantages, pruning_mask):
-            - pruned_advantages: Advantages with pruned samples zeroed
-            - pruning_mask: Boolean mask of kept samples
-    """
-    batch_size = base_advantages.shape[0]
-    pruning_mask = torch.ones(batch_size, dtype=torch.bool, device=base_advantages.device)
-    
-    # Compute cumulative returns for ranking
-    token_level_rewards = data.batch["token_level_rewards"]
-    response_mask = data.batch["response_mask"]
-    
-    # Sum rewards for each trajectory
-    trajectory_returns = (token_level_rewards * response_mask).sum(dim=-1)  # [batch_size]
-    
-    # Prune within each sibling group
-    for sibling_indices in sibling_groups:
-        if len(sibling_indices) <= 1:
-            continue
+        truncation_rate = self.truncated_leaves / max(self.total_leaves, 1)
         
-        # Get returns for this group
-        sibling_returns = trajectory_returns[sibling_indices]
+        if truncation_rate > 0.5:
+            logger_obj.warning(
+                f"[Hierarchical GRPO] High truncation rate: {truncation_rate:.1%} of leaves truncated. "
+                f"Consider increasing response_length or reducing max_tree_depth."
+            )
         
-        # Determine how many to keep
-        n_keep = max(1, int(len(sibling_indices) * prune_ratio))
-        
-        # Get top-k indices
-        _, top_k_relative_indices = torch.topk(sibling_returns, k=n_keep)
-        top_k_indices = [sibling_indices[i] for i in top_k_relative_indices.cpu().tolist()]
-        
-        # Mark pruned samples
-        for idx in sibling_indices:
-            if idx not in top_k_indices:
-                pruning_mask[idx] = False
-    
-    # Apply pruning mask
-    pruned_advantages = base_advantages.clone()
-    pruned_advantages[~pruning_mask] = 0.0
-    
-    logger.info(f"Pruned {(~pruning_mask).sum().item()}/{batch_size} trajectories")
-    
-    return pruned_advantages, pruning_mask
+        if self.truncation_details:
+            avg_ratio = sum(d["ratio"] for d in self.truncation_details) / len(self.truncation_details)
+            logger_obj.info(
+                f"[Hierarchical GRPO] Truncated leaves avg retention: {avg_ratio:.1%} of original length"
+            )
 
 
 def compute_tree_grpo_advantage(
@@ -147,7 +83,7 @@ def compute_tree_grpo_advantage(
     norm_by_std: bool = True,
 ) -> torch.Tensor:
     """
-    Compute GRPO-style tree advantage.
+    Compute GRPO-style tree advantage (leaf-level only, for compatibility).
     
     GRPO computes advantages relative to the mean of a group of samples
     from the same prompt. For tree search, sibling groups naturally form
@@ -162,56 +98,237 @@ def compute_tree_grpo_advantage(
     Returns:
         GRPO-style relative advantages
     """
-    if base_advantages is None:
-        # Use cumulative rewards as base
         token_level_rewards = data.batch["token_level_rewards"]
-        response_mask = data.batch["response_mask"]
-        # Sum rewards for each trajectory
-        base_advantages = (token_level_rewards * response_mask).sum(dim=-1, keepdim=True)
-        # Broadcast to all tokens
-        base_advantages = base_advantages.expand_as(token_level_rewards)
-    
-    batch_size = base_advantages.shape[0]
     response_mask = data.batch["response_mask"]
     
-    # Initialize GRPO advantages
-    grpo_advantages = torch.zeros_like(base_advantages)
+    # Compute outcome rewards (scalar per trajectory)
+    outcome_rewards = (token_level_rewards * response_mask).sum(dim=-1)  # [batch_size]
+    
+    # Initialize advantages (scalar per trajectory)
+    advantages_scalar = torch.zeros_like(outcome_rewards)
     
     # For each sibling group, compute group-relative advantage
     for sibling_indices in sibling_groups:
         if len(sibling_indices) <= 1:
-            # Single trajectory, no comparison
             continue
         
-        # Extract advantages for this sibling group
-        group_advs = base_advantages[sibling_indices]  # [n_siblings, response_length]
-        group_mask = response_mask[sibling_indices]
+        group_rewards = outcome_rewards[sibling_indices]
+        group_mean = group_rewards.mean()
         
-        # Compute masked mean across siblings
-        masked_sum = (group_advs * group_mask).sum(dim=0)  # [response_length]
-        mask_count = group_mask.sum(dim=0).clamp(min=1)
-        group_mean = masked_sum / mask_count  # [response_length]
-        
-        # Compute std if needed
         if norm_by_std:
-            # Compute variance
-            diff = (group_advs - group_mean.unsqueeze(0)) * group_mask
-            variance = (diff ** 2).sum(dim=0) / mask_count
-            group_std = torch.sqrt(variance + 1e-8)
+            group_std = group_rewards.std() + 1e-8
         else:
             group_std = 1.0
         
-        # Compute relative advantage for each sibling
         for idx in sibling_indices:
-            grpo_advantages[idx] = (base_advantages[idx] - group_mean) / group_std
+            advantages_scalar[idx] = (outcome_rewards[idx] - group_mean) / group_std
     
-    # Apply response mask
-    grpo_advantages = grpo_advantages * response_mask
+    # Broadcast to token dimension
+    advantages = advantages_scalar.unsqueeze(-1) * response_mask
     
     # Whiten advantages
-    grpo_advantages = masked_whiten(grpo_advantages, response_mask)
+    advantages = masked_whiten(advantages, response_mask)
     
-    return grpo_advantages
+    return advantages
+
+
+def compute_hierarchical_tree_grpo_advantage(
+    data: DataProto,
+    norm_by_std: bool = True,
+) -> torch.Tensor:
+    """
+    Compute turn-level GRPO advantage with strict truncation handling.
+    
+    Key features:
+    - Detects truncated leaves (where original_response_len > actual response_mask length)
+    - Skips truncated leaves (don't assign advantages, exclude from training)
+    - For valid leaves: assigns accurate turn-level advantages based on node completion probability
+    - Uses reliable prompt_len from metadata (not inferred from path_info)
+    - Ensures every LLM token gets proper advantage (tool tokens filtered by response_mask)
+    
+    Requirements:
+    - leaf_paths must be in new format: List[dict] with keys: "path", "prompt_len", "original_response_len"
+    
+    Args:
+        data: DataProto with tree search samples (must have enriched leaf_paths in metadata)
+        norm_by_std: Whether to normalize by group std
+        
+    Returns:
+        Token-level advantages (truncated leaves get zero advantages)
+    """
+    token_level_rewards = data.batch["token_level_rewards"]
+    response_mask = data.batch["response_mask"]
+    
+    outcome_rewards = (token_level_rewards * response_mask).sum(dim=-1)
+    is_successful = (outcome_rewards > 0).float()
+    
+    tree_metadata_list = data.non_tensor_batch.get("__tree_metadata__", [])
+    if not tree_metadata_list:
+        logger.warning("[Hierarchical GRPO] No tree metadata, fallback to flat GRPO")
+        return compute_tree_grpo_advantage(data, get_sibling_groups(data), None, norm_by_std)
+    
+    batch_size = len(data.batch)
+    seq_len = response_mask.shape[1]
+    token_advantages = torch.zeros(batch_size, seq_len, dtype=torch.float32, device=outcome_rewards.device)
+    
+    monitor = _AdvantageAssignmentMonitor()
+    sample_offset = 0
+    
+    for tree_idx, tree_metadata in enumerate(tree_metadata_list):
+        n_leaves = tree_metadata.get("n_leaves", 0)
+        hierarchical_groups = tree_metadata.get("hierarchical_sibling_groups", {})
+        leaf_paths = tree_metadata.get("leaf_paths", [])
+        node_to_leaves = tree_metadata.get("node_to_leaves", {})
+        
+        if not hierarchical_groups or not leaf_paths:
+            logger.warning(f"[Hierarchical GRPO] Tree {tree_idx} missing metadata, skipping")
+            sample_offset += n_leaves
+            monitor.record_skipped_tree()
+            continue
+        
+        # Step 0: Detect truncated leaves
+        truncated_leaf_indices = set()
+        
+        for leaf_idx, leaf_meta in enumerate(leaf_paths):
+            monitor.total_leaves += 1
+            global_idx = leaf_idx + sample_offset
+            
+            original_response_len = leaf_meta.get("original_response_len", 0)
+            actual_response_len = int(response_mask[global_idx].sum().item())
+            
+            if original_response_len > actual_response_len:
+                truncated_leaf_indices.add(leaf_idx)
+                monitor.record_truncation(
+                    tree_idx, leaf_idx, global_idx, 
+                    original_response_len, actual_response_len
+                )
+        
+        # Skip tree if all leaves truncated
+        if truncated_leaf_indices and len(truncated_leaf_indices) == n_leaves:
+            logger.warning(f"[Hierarchical GRPO] Tree {tree_idx}: all {n_leaves} leaves truncated, skipping")
+            sample_offset += n_leaves
+            monitor.record_skipped_tree()
+            continue
+        
+        # Step 1: Compute node advantages (exclude truncated leaves)
+        node_advantages = {}
+        leaf_set_to_node = {
+            tuple(sorted(leaves_idx)): node_id
+            for node_id, leaves_idx in node_to_leaves.items()
+            if leaves_idx
+        }
+        
+        for depth, groups_at_depth in hierarchical_groups.items():
+            for sibling_leaf_groups in groups_at_depth:
+                if len(sibling_leaf_groups) <= 1:
+                    continue
+                
+                node_entries = []
+                node_probs = []
+                
+                for descendant_leaf_indices in sibling_leaf_groups:
+                    if not descendant_leaf_indices:
+                        continue
+                    
+                    # Exclude truncated leaves
+                    valid_descendants = [
+                        idx for idx in descendant_leaf_indices 
+                        if idx not in truncated_leaf_indices
+                    ]
+                    
+                    if not valid_descendants:
+                        continue
+                    
+                    # Identify node_id
+                    leaf_tuple = tuple(sorted(descendant_leaf_indices))
+                    node_id = leaf_set_to_node.get(leaf_tuple)
+                    
+                    if node_id is None:
+                        # Fallback: use first valid leaf's path
+                        first_valid_idx = valid_descendants[0]
+                        if first_valid_idx < len(leaf_paths):
+                            leaf_data = leaf_paths[first_valid_idx]
+                            path = leaf_data.get("path", [])
+                            
+                            for node_info in path:
+                                if node_info.get("depth") == depth:
+                                    node_id = node_info.get("node_id")
+                                    break
+                    
+                    if node_id is None:
+                        continue
+                    
+                    # Compute success rate from valid descendants only
+                    global_indices = [idx + sample_offset for idx in valid_descendants]
+                    if not global_indices:
+                        continue
+                    
+                    success_rate = is_successful[global_indices].mean().item()
+                    node_entries.append((node_id, valid_descendants))
+                    node_probs.append(success_rate)
+                
+                if len(node_probs) <= 1:
+                    continue
+                
+                # Compute relative advantages
+                node_probs_tensor = torch.tensor(node_probs, dtype=torch.float32, device=outcome_rewards.device)
+                group_mean = node_probs_tensor.mean()
+                group_std = node_probs_tensor.std() + 1e-8 if norm_by_std else 1.0
+                
+                for (node_id, _), node_prob in zip(node_entries, node_probs):
+                    relative_advantage = ((node_prob - group_mean) / group_std).item()
+                    node_advantages[node_id] = relative_advantage
+        
+        # Step 2: Assign token-level advantages (skip truncated leaves)
+        for leaf_idx, leaf_meta in enumerate(leaf_paths):
+            if leaf_idx in truncated_leaf_indices:
+                continue  # Keep advantages as 0 for truncated leaves
+            
+            global_idx = leaf_idx + sample_offset
+            
+            # Extract path and prompt_len
+            path_info = leaf_meta.get("path", [])
+            prompt_len = leaf_meta.get("prompt_len", 0)
+            
+            if not path_info or not prompt_len:
+                logger.warning(
+                    f"[Hierarchical GRPO] Leaf {leaf_idx} missing path or prompt_len, skipping"
+                )
+                continue
+            
+            # Assign advantages to token ranges
+            for node_info in path_info:
+                node_id = node_info.get("node_id")
+                token_start = node_info.get("token_start", 0)
+                token_end = node_info.get("token_end", 0)
+                
+                # Skip if entirely in prompt region
+                if token_end <= prompt_len:
+                    continue
+                
+                # Convert to response coordinates
+                response_start = max(token_start - prompt_len, 0)
+                response_end = min(token_end - prompt_len, seq_len)
+                
+                if response_end <= response_start:
+                    continue
+                
+                advantage = node_advantages.get(node_id, 0.0)
+                token_advantages[global_idx, response_start:response_end] = advantage
+        
+        sample_offset += n_leaves
+    
+    # Apply response_mask (filters tool tokens automatically)
+    token_advantages = token_advantages * response_mask
+    
+    # Whiten advantages
+    token_advantages = masked_whiten(token_advantages, response_mask)
+    
+    # Log summary
+    logger.info(f"[Hierarchical GRPO] Advantage assignment complete: {monitor.get_summary()}")
+    monitor.log_warnings(logger)
+    
+    return token_advantages
 
 
 def compute_tree_aware_advantage(
@@ -230,14 +347,12 @@ def compute_tree_aware_advantage(
     Args:
         data: DataProto with tree search samples
         advantage_mode: Mode for advantage computation:
-            - "standard": Standard GAE (ignores tree structure)
-            - "relative": Relative advantages among siblings
-            - "pruned": With trajectory pruning
-            - "hybrid": Combination of relative + pruning
-            - "grpo": GRPO-style group relative advantage (default)
-        gamma: Discount factor
-        lam: GAE lambda
-        config: Algorithm config (optional, for extracting additional params)
+            - "standard": Standard GAE (requires critic, ignores tree structure)
+            - "grpo": GRPO-style group relative advantage (leaf-level only)
+            - "hierarchical_grpo": Turn-level GRPO with node completion probability (recommended)
+        gamma: Discount factor (used for standard mode)
+        lam: GAE lambda (used for standard mode)
+        config: Algorithm config (optional, for norm_adv_by_std_in_grpo)
         
     Returns:
         DataProto with computed advantages and returns
@@ -246,8 +361,6 @@ def compute_tree_aware_advantage(
     kwargs = {}
     if config:
         kwargs["norm_adv_by_std_in_grpo"] = config.get("norm_adv_by_std_in_grpo", True)
-        kwargs["prune_ratio"] = config.get("prune_ratio", 0.5)
-        kwargs["temperature"] = config.get("temperature", 1.0)
     
     mode = advantage_mode
     # Check if this is a tree search batch
@@ -269,76 +382,46 @@ def compute_tree_aware_advantage(
     # Get sibling groups from tree structure
     sibling_groups = get_sibling_groups(data)
     
-    # Compute base advantages with GAE
-    base_advantages, returns = core_algos.compute_gae_advantage_return(
-        token_level_rewards=data.batch["token_level_rewards"],
-        values=data.batch["values"],
-        response_mask=data.batch["response_mask"],
-        gamma=gamma,
-        lam=lam,
-    )
-    
+    # GRPO and hierarchical_grpo modes don't need critic values
     if mode == "grpo":
-        # GRPO-style group relative advantage
+        # GRPO uses group-relative rewards without value function (leaf-level only)
         norm_by_std = kwargs.get("norm_adv_by_std_in_grpo", True)
         advantages = compute_tree_grpo_advantage(
             data=data,
             sibling_groups=sibling_groups,
-            base_advantages=base_advantages,
+            base_advantages=None,  # Will use token_level_rewards internally
             norm_by_std=norm_by_std,
         )
-    
-    elif mode == "relative":
-        # Compute relative advantages among siblings
-        temperature = kwargs.get("temperature", 1.0)
-        advantages = compute_tree_relative_advantage(
-            data=data,
-            sibling_groups=sibling_groups,
-            base_advantages=base_advantages,
-            temperature=temperature,
-        )
-    
-    elif mode == "pruned":
-        # Prune low-performing trajectories
-        prune_ratio = kwargs.get("prune_ratio", 0.5)
-        advantages, pruning_mask = compute_tree_pruned_advantage(
-            data=data,
-            sibling_groups=sibling_groups,
-            base_advantages=base_advantages,
-            prune_ratio=prune_ratio,
-        )
-        # Store pruning mask for later use
-        data.batch["__pruning_mask__"] = pruning_mask
-    
-    elif mode == "hybrid":
-        # Combine relative and pruning
-        prune_ratio = kwargs.get("prune_ratio", 0.5)
-        temperature = kwargs.get("temperature", 1.0)
+        # Compute returns from cumulative rewards
+        token_level_rewards = data.batch["token_level_rewards"]
+        response_mask = data.batch["response_mask"]
+        returns = token_level_rewards.cumsum(dim=-1) * response_mask
         
-        # First compute relative advantages
-        relative_advantages = compute_tree_relative_advantage(
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
+        return data
+    
+    elif mode == "hierarchical_grpo":
+        # Multi-level GRPO with node completion probability P
+        norm_by_std = kwargs.get("norm_adv_by_std_in_grpo", True)
+        advantages = compute_hierarchical_tree_grpo_advantage(
             data=data,
-            sibling_groups=sibling_groups,
-            base_advantages=base_advantages,
-            temperature=temperature,
+            norm_by_std=norm_by_std,
         )
+        # Compute returns from cumulative rewards
+        token_level_rewards = data.batch["token_level_rewards"]
+        response_mask = data.batch["response_mask"]
+        returns = token_level_rewards.cumsum(dim=-1) * response_mask
         
-        # Then apply pruning
-        advantages, pruning_mask = compute_tree_pruned_advantage(
-            data=data,
-            sibling_groups=sibling_groups,
-            base_advantages=relative_advantages,
-            prune_ratio=prune_ratio,
-        )
-        data.batch["__pruning_mask__"] = pruning_mask
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
+        return data
     
     else:
-        raise ValueError(f"Unknown tree advantage mode: {mode}")
-    
-    data.batch["advantages"] = advantages
-    data.batch["returns"] = returns
-    
-    return data
+        raise ValueError(
+            f"Unknown tree advantage mode: {mode}. "
+            f"Supported modes: 'standard', 'grpo', 'hierarchical_grpo'"
+        )
 
 
 def tree_advantage_stats(data: DataProto) -> dict:
@@ -347,7 +430,6 @@ def tree_advantage_stats(data: DataProto) -> dict:
     
     Returns dict with metrics like:
     - advantage variance within/between sibling groups
-    - pruning statistics
     - tree structure stats
     """
     if not is_tree_search_batch(data):
@@ -398,11 +480,6 @@ def tree_advantage_stats(data: DataProto) -> dict:
                 stats["tree/advantage_within_var"] = sum(within_var) / len(within_var)
             if between_means:
                 stats["tree/advantage_between_var"] = torch.tensor(between_means).var().item()
-    
-    # Pruning statistics
-    if "__pruning_mask__" in data.batch:
-        pruning_mask = data.batch["__pruning_mask__"]
-        stats["tree/pruning_kept_ratio"] = pruning_mask.float().mean().item()
     
     return stats
 

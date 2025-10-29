@@ -38,6 +38,7 @@ class TreeSearchConfig:
     save_visualization: bool = False
     visualization_dir: Optional[str] = None
     viz_max_trees: int = 5
+    viz_trigger: str = "after_advantage"  # 'after_rollout' | 'after_reward' | 'after_advantage' | 'all'
     
     def to_dict(self) -> dict:
         """转换为字典"""

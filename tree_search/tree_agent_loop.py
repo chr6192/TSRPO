@@ -148,9 +148,10 @@ class TreeAgentLoop(AgentLoopBase):
             messages=messages.copy(),
         )
         
-        # BFS traversal
+        # BFS traversal - 保存所有节点以支持多层级信用分配
         current_layer = [root]
         all_leaves = []
+        all_nodes = [root]  # 保存所有节点（包括中间节点）
         layer_idx = 0
         
         while current_layer and layer_idx < self.max_tree_depth:
@@ -158,6 +159,7 @@ class TreeAgentLoop(AgentLoopBase):
                 next_layer, new_leaves = await self._expand_layer(current_layer, sampling_params, metrics)
             
             all_leaves.extend(new_leaves)
+            all_nodes.extend(next_layer)  # 保存这一层的所有节点
             current_layer = [node for node in next_layer if not node.is_terminal]
             layer_idx += 1
         
@@ -190,8 +192,8 @@ class TreeAgentLoop(AgentLoopBase):
         # Convert leaves to AgentLoopOutput format
         trajectories = [self._node_to_output(leaf) for leaf in all_leaves]
         
-        # Build tree structure for relative advantage computation
-        tree_structure = self._build_tree_structure(all_leaves, root.node_id)
+        # Build tree structure for multi-level credit assignment
+        tree_structure = self._build_tree_structure(all_leaves, all_nodes, root.node_id)
         
         # Return the first trajectory as the main output, but include all trajectories
         # and tree structure in extra_fields for tree-aware processing
@@ -469,58 +471,213 @@ class TreeAgentLoop(AgentLoopBase):
             metrics=node.metrics,
         )
     
-    def _build_tree_structure(self, leaves: list[TreeNode], root_id: str) -> dict:
+    def _build_leaf_path_info(self, leaf: TreeNode, all_nodes_dict: dict[str, TreeNode]) -> list[dict]:
         """
-        Build tree structure metadata for relative advantage computation.
+        Build path information for a leaf trajectory.
         
-        Returns a dict that can be stored in non_tensor_batch for later use.
+        Returns list of node info along the path from root to leaf,
+        including token boundaries for each node's contribution.
+        
+        Returns:
+            List[dict]: [{node_id, depth, token_start, token_end, parent_id}, ...]
         """
-        # Build parent-child relationships
-        node_map = {root_id: {"id": root_id, "children": [], "depth": 0}}
+        path_info = []
+        current_node = leaf
         
-        for leaf in leaves:
-            # Reconstruct path from leaf to root
-            current_id = leaf.node_id
-            parent_id = leaf.parent_id
-            depth = leaf.depth
+        # Build path from leaf to root (will reverse later)
+        while current_node:
+            node_info = {
+                "node_id": current_node.node_id,
+                "depth": current_node.depth,
+                "parent_id": current_node.parent_id,
+            }
+            path_info.append(node_info)
             
-            if current_id not in node_map:
-                node_map[current_id] = {
-                    "id": current_id,
-                    "parent_id": parent_id,
-                    "children": [],
-                    "depth": depth,
-                    "branch_idx": leaf.branch_idx,
-                    "is_leaf": True,
-                }
-            
-            # Track all nodes in the path
-            while parent_id and parent_id not in node_map:
-                node_map[parent_id] = {
-                    "id": parent_id,
-                    "children": [],
-                    "depth": depth - 1,
-                }
-                # Can't easily reconstruct parent chain without storing full tree
-                # This is a simplified version
+            # Move to parent
+            if current_node.parent_id and current_node.parent_id in all_nodes_dict:
+                current_node = all_nodes_dict[current_node.parent_id]
+            else:
                 break
         
-        # Build adjacency for relative advantage computation
-        # Get actual n_branches used (might be different if dynamically changed)
+        # Reverse to get root → leaf order
+        path_info.reverse()
+        
+        # Compute token boundaries
+        # Each node's tokens = tokens added from parent to this node
+        for i, node_info in enumerate(path_info):
+            if i == 0:
+                # Root node: all initial prompt tokens
+                node_info["token_start"] = 0
+                node_info["token_end"] = len(all_nodes_dict[node_info["node_id"]].prompt_ids)
+            else:
+                # Non-root: tokens from parent's end to this node's end
+                parent_info = path_info[i-1]
+                current = all_nodes_dict[node_info["node_id"]]
+                node_info["token_start"] = parent_info["token_end"]
+                node_info["token_end"] = len(current.prompt_ids)
+        
+        return path_info
+    
+    def _build_tree_structure(self, leaves: list[TreeNode], all_nodes: list[TreeNode], root_id: str) -> dict:
+        """
+        Build complete tree structure metadata for multi-level credit assignment.
+        
+        Args:
+            leaves: Leaf nodes (trajectories)
+            all_nodes: All nodes in the tree (including intermediate nodes)
+            root_id: Root node ID
+            
+        Returns:
+            Dict with complete tree topology for multi-level advantage computation
+        """
+        # 1. Build complete node map and dict for path reconstruction
+        node_map = {}
+        node_id_to_idx = {}  # node_id -> index in all_nodes
+        all_nodes_dict = {node.node_id: node for node in all_nodes}  # For path reconstruction
+        
+        for idx, node in enumerate(all_nodes):
+            node_id_to_idx[node.node_id] = idx
+            node_map[node.node_id] = {
+                "id": node.node_id,
+                "parent_id": node.parent_id,
+                "children": [],
+                "depth": node.depth,
+                "branch_idx": node.branch_idx,
+                "is_leaf": node.is_terminal or node in leaves,
+                "is_root": node.node_id == root_id,
+            }
+        
+        # 2. Build parent-child relationships
+        parent_to_children = {}
+        for node in all_nodes:
+            if node.parent_id:
+                if node.parent_id not in parent_to_children:
+                    parent_to_children[node.parent_id] = []
+                parent_to_children[node.parent_id].append(node.node_id)
+                # Update children in node_map
+                if node.parent_id in node_map:
+                    node_map[node.parent_id]["children"].append(node.node_id)
+        
+        # 3. Build leaf-to-node mapping (which leaf indices correspond to which node)
+        leaf_id_to_idx = {leaf.node_id: idx for idx, leaf in enumerate(leaves)}
+        node_to_leaves = {}  # node_id -> list of leaf indices descended from this node
+        
+        def collect_descendant_leaves(node_id: str) -> list[int]:
+            """Recursively collect all leaf indices descended from node_id"""
+            if node_id in leaf_id_to_idx:
+                # This is a leaf
+                return [leaf_id_to_idx[node_id]]
+            
+            # Collect from all children
+            leaf_indices = []
+            for child_id in parent_to_children.get(node_id, []):
+                leaf_indices.extend(collect_descendant_leaves(child_id))
+            return leaf_indices
+        
+        for node_id in node_map.keys():
+            node_to_leaves[node_id] = collect_descendant_leaves(node_id)
+        
+        # 4. Compute multi-level sibling groups (for each depth level)
+        hierarchical_sibling_groups = self._compute_hierarchical_sibling_groups(
+            all_nodes, leaves, node_to_leaves, parent_to_children
+        )
+        
+        # 5. Build path information for each leaf (for turn-level advantage assignment)
+        leaf_paths = []
+        for leaf in leaves:
+            path_info = self._build_leaf_path_info(leaf, all_nodes_dict)
+            
+            # Store complete metadata for accurate token mapping and truncation detection
+            leaf_paths.append({
+                "path": path_info,  # Token boundaries for each node in the path
+                "prompt_len": len(leaf.prompt_ids) - len(leaf.response_mask),  # Initial prompt length
+                "original_response_len": len(leaf.response_mask),  # Response length before truncation
+                "original_total_len": len(leaf.prompt_ids),  # Total length before truncation
+            })
+        
+        # 6. Get actual n_branches used
         current_tree_config = get_tree_config()
         actual_n_branches = current_tree_config.n_branches if current_tree_config.enabled else self.n_branches
         
         tree_metadata = {
+            # Basic info
             "n_leaves": len(leaves),
             "n_branches": actual_n_branches,
-            "max_depth": max(leaf.depth for leaf in leaves) if leaves else 0,
+            "max_depth": max(node.depth for node in all_nodes) if all_nodes else 0,
+            
+            # Node information
             "leaf_ids": [leaf.node_id for leaf in leaves],
             "node_map": node_map,
-            # For relative advantage: map each leaf index to its siblings
-            "sibling_groups": self._compute_sibling_groups(leaves),
+            "parent_to_children": parent_to_children,
+            "node_to_leaves": node_to_leaves,
+            
+            # Multi-level sibling groups for advantage computation
+            "hierarchical_sibling_groups": hierarchical_sibling_groups,
+            
+            # Turn-level path information for each leaf
+            "leaf_paths": leaf_paths,  # List[List[{node_id, depth, token_start, token_end}]]
+            
+            # Backward compatibility: leaf-level sibling groups
+            "sibling_groups": hierarchical_sibling_groups.get(max(node.depth for node in leaves) if leaves else 0, []),
         }
         
         return tree_metadata
+    
+    def _compute_hierarchical_sibling_groups(
+        self, 
+        all_nodes: list[TreeNode], 
+        leaves: list[TreeNode],
+        node_to_leaves: dict[str, list[int]],
+        parent_to_children: dict[str, list[str]]
+    ) -> dict[int, list[list[int]]]:
+        """
+        Compute multi-level sibling groups for hierarchical credit assignment.
+        
+        For each depth level, group nodes by their parent and map to leaf indices.
+        This enables computing relative advantages at every decision point in the tree.
+        
+        Args:
+            all_nodes: All nodes in tree
+            leaves: Leaf nodes
+            node_to_leaves: Mapping from node_id to descendant leaf indices
+            parent_to_children: Mapping from parent_id to child node_ids
+            
+        Returns:
+            Dict[depth -> List[List[leaf_idx]]]
+            For each depth, a list of sibling groups (each group is list of leaf indices)
+        """
+        from collections import defaultdict
+        
+        # Group nodes by depth and parent
+        depth_parent_to_nodes = defaultdict(lambda: defaultdict(list))
+        
+        for node in all_nodes:
+            if node.parent_id:  # Skip root
+                depth_parent_to_nodes[node.depth][node.parent_id].append(node.node_id)
+        
+        # Convert to leaf-index-based sibling groups
+        hierarchical_groups = {}
+        
+        for depth, parent_groups in depth_parent_to_nodes.items():
+            groups_at_depth = []
+            
+            for parent_id, sibling_node_ids in parent_groups.items():
+                # Collect all leaf indices descended from these siblings
+                sibling_leaf_groups = []
+                
+                for sibling_id in sibling_node_ids:
+                    descendant_leaves = node_to_leaves.get(sibling_id, [])
+                    if descendant_leaves:
+                        sibling_leaf_groups.append(descendant_leaves)
+                
+                # Add this sibling group if it has multiple branches
+                if len(sibling_leaf_groups) > 1:
+                    groups_at_depth.append(sibling_leaf_groups)
+            
+            if groups_at_depth:
+                hierarchical_groups[depth] = groups_at_depth
+        
+        return hierarchical_groups
     
     def _compute_sibling_groups(self, leaves: list[TreeNode]) -> list[list[int]]:
         """

@@ -25,6 +25,8 @@ from .retool_tree_dataset import TreeRetoolDataset
 
 from tree_search.tree_rollout_manager import TreeAgentLoopManager
 from tree_search.tree_advantage import compute_tree_aware_advantage
+from tree_search.config import get_tree_config
+from tree_search.tree_visualization import visualize_batch_trees
 
 
 class TreePPOTrainer(RayPPOTrainer):
@@ -250,6 +252,42 @@ class TreePPOTrainer(RayPPOTrainer):
             print(f"[TreePPOTrainer] Tree structures available: {len(tree_structures)} samples")
         
         return expanded_batch, gen_batch_output
+    
+    def _maybe_visualize_trees(self, data: DataProto, trigger: str, step: int) -> None:
+        """
+        根据配置决定是否可视化树结构。
+        
+        Args:
+            data: DataProto with tree metadata
+            trigger: 触发点 ('after_rollout' | 'after_reward' | 'after_advantage')
+            step: 当前训练步数
+        """
+        tree_config = get_tree_config()
+        
+        if not tree_config.save_visualization or not tree_config.visualization_dir:
+            return
+        
+        # 检查是否应该在这个触发点可视化
+        if tree_config.viz_trigger not in [trigger, "all"]:
+            return
+        
+        # 检查是否是树搜索 batch
+        is_tree_batch = "__is_tree_search__" in data.non_tensor_batch and \
+                       data.non_tensor_batch["__is_tree_search__"].any()
+        
+        if not is_tree_batch:
+            return
+        
+        try:
+            print(f"[TreePPOTrainer] Visualizing trees at {trigger} (step {step})")
+            visualize_batch_trees(
+                data=data,
+                output_dir=tree_config.visualization_dir,
+                prefix=f"step{step}_{trigger}",
+                max_trees=tree_config.viz_max_trees,
+            )
+        except Exception as e:
+            print(f"[TreePPOTrainer] Visualization failed: {e}")
     
     def _compute_tree_aware_advantage(self, data: DataProto) -> DataProto:
         """
