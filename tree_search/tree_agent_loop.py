@@ -159,7 +159,8 @@ class TreeAgentLoop(AgentLoopBase):
                 next_layer, new_leaves = await self._expand_layer(current_layer, sampling_params, metrics)
             
             all_leaves.extend(new_leaves)
-            all_nodes.extend(next_layer)  # 保存这一层的所有节点
+            all_nodes.extend(next_layer)  # 保存这一层的非终止节点
+            all_nodes.extend(new_leaves)  # 保存这一层的终止节点（叶子）
             current_layer = [node for node in next_layer if not node.is_terminal]
             layer_idx += 1
         
@@ -179,6 +180,7 @@ class TreeAgentLoop(AgentLoopBase):
             try:
                 child = await self._expand_branch(root, 0, sampling_params, {"parent_node": root, "branch_idx": 0})
                 all_leaves = [child]
+                all_nodes.append(child)  # CRITICAL: Add child to all_nodes to maintain invariant (all_leaves ⊆ all_nodes)
                 logger.info(f"[TreeAgentLoop] Emergency generation successful: {len(child.response_mask)} response tokens")
             except Exception as e:
                 logger.error(f"[TreeAgentLoop] Emergency generation failed: {type(e).__name__}: {e}")
