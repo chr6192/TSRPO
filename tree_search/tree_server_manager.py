@@ -218,7 +218,7 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
                 parent_request_id=parent_request_id,
             )
             logger.debug(f"Generated with parent prefix sharing: {request_id} -> {parent_request_id}")
-            return output
+            return output.token_ids  # Return token IDs, not TokenOutput object
         except (TypeError, AttributeError) as e:
             # Fallback: server doesn't support parent_request_id
             # This is expected for non-SGLang backends
@@ -229,7 +229,7 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
                 sampling_params=sampling_params,
                 image_data=image_data,
             )
-            return output
+            return output.token_ids  # Return token IDs, not TokenOutput object
     
     def get_tree_statistics(self) -> dict:
         """Get statistics about tree structure and server allocation."""

@@ -52,13 +52,13 @@ clip_ratio_high=0.28
 
 max_turns=8
 max_prompt_length=2048
-max_response_length=8192
+max_response_length=2048
 actor_lr=1e-6
 
 # ================= Tree Search 参数 =================
 # 树搜索核心参数
-n_branches=3                    # 每个节点的分支数（建议 2-4）
-max_tree_depth=3               # 树的最大深度（建议 2-3）
+n_branches=2                    # 每个节点的分支数（建议 2-4）
+max_tree_depth=2               # 树的最大深度（建议 2-3）
 tree_mode="full"                # 'full' 或 'best_only'（未实现）
 
 # Tree advantage 参数
@@ -72,13 +72,13 @@ tree_reward_shaping="normalize" # 'normalize' | 'penalty' | 'bonus' | null
 # Batch size 管理
 # 预期 batch size: train_batch_size * n_branches^max_tree_depth
 # 32 * 3^2 = 288 (可控)
-train_batch_size=32             # 减小以容纳树展开
-ppo_mini_batch_size=16
+train_batch_size=4             # 减小以容纳树展开
+ppo_mini_batch_size=4
 n_resp_per_prompt=1             # 树搜索本身产生多个样本，无需重复采样
 n_resp_per_prompt_val=1
 
 # Tree batch size 限制（使用 + 前缀）
-tree_max_batch_size=512         # 最大允许的 batch size
+tree_max_batch_size=16         # 最大允许的 batch size
 
 # Visualization
 tree_save_visualization=True

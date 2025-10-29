@@ -23,6 +23,8 @@ from verl.utils.rollout_trace import rollout_trace_op
 
 from tree_search.config import get_tree_config
 
+import traceback
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -165,9 +167,11 @@ class TreeAgentLoop(AgentLoopBase):
         if not all_leaves:
             # Fallback: root is the only trajectory
             # CRITICAL: root has no response yet, we must generate one to satisfy AgentLoop contract
-            logger.warning(f"[TreeAgentLoop] No leaves generated in tree expansion!")
-            logger.warning(f"[TreeAgentLoop] Root node has {len(root.response_mask)} response tokens (should have at least 1)")
-            logger.warning(f"[TreeAgentLoop] Generating emergency response from root to satisfy AgentLoop contract")
+            logger.error(f"[TreeAgentLoop] No leaves generated in tree expansion!")
+            logger.error(f"[TreeAgentLoop] Root node has {len(root.response_mask)} response tokens (should have at least 1)")
+            logger.error(f"[TreeAgentLoop] This means ALL expansion attempts failed in layer 0")
+            logger.error(f"[TreeAgentLoop] Attempted to expand with n_branches={get_tree_config().n_branches if get_tree_config().enabled else self.n_branches}")
+            logger.error(f"[TreeAgentLoop] Generating emergency response from root to satisfy AgentLoop contract")
             
             # Generate at least one response from root to avoid empty response_ids
             try:
@@ -175,7 +179,8 @@ class TreeAgentLoop(AgentLoopBase):
                 all_leaves = [child]
                 logger.info(f"[TreeAgentLoop] Emergency generation successful: {len(child.response_mask)} response tokens")
             except Exception as e:
-                logger.error(f"[TreeAgentLoop] Emergency generation failed: {e}")
+                logger.error(f"[TreeAgentLoop] Emergency generation failed: {type(e).__name__}: {e}")
+                logger.error(f"[TreeAgentLoop] Emergency generation traceback:\n{''.join(traceback.format_exception(type(e), e, e.__traceback__))}")
                 # Last resort: return root anyway and let it fail with clear error
                 logger.error(f"[TreeAgentLoop] Returning root with empty response - this will cause ValueError in padding")
                 all_leaves = [root]
@@ -229,9 +234,10 @@ class TreeAgentLoop(AgentLoopBase):
             if self._should_terminate_node(node):
                 node.is_terminal = True
                 terminated_nodes += 1
-                logger.debug(f"[TreeAgentLoop._expand_layer] Node {node.node_id} terminated: "
-                           f"response_mask={len(node.response_mask)}, "
-                           f"assistant_turns={node.assistant_turns}, user_turns={node.user_turns}")
+                logger.info(f"[TreeAgentLoop._expand_layer] Node {node.node_id} terminated: "
+                           f"response_mask={len(node.response_mask)}/{self.response_length}, "
+                           f"assistant_turns={node.assistant_turns}/{self.max_assistant_turns}, "
+                           f"user_turns={node.user_turns}/{self.max_user_turns}")
                 continue
             
             # Create n_branches for this node
@@ -243,7 +249,7 @@ class TreeAgentLoop(AgentLoopBase):
                 task = self._expand_branch(node, branch_idx, sampling_params, task_info)
                 all_tasks.append(task)
         
-        logger.debug(f"[TreeAgentLoop._expand_layer] Created {len(all_tasks)} expansion tasks ({terminated_nodes} nodes terminated)")
+        logger.info(f"[TreeAgentLoop._expand_layer] Created {len(all_tasks)} expansion tasks ({terminated_nodes} nodes terminated)")
         
         # Execute all branches concurrently
         with simple_timer("concurrent_expansion", metrics["total"]):
@@ -257,7 +263,9 @@ class TreeAgentLoop(AgentLoopBase):
         for idx, result in enumerate(results):
             if isinstance(result, Exception):
                 failed_expansions += 1
+                # Log full traceback for debugging
                 logger.error(f"[TreeAgentLoop._expand_layer] Branch expansion {idx} failed: {type(result).__name__}: {result}")
+                logger.error(f"[TreeAgentLoop._expand_layer] Full traceback:\n{''.join(traceback.format_exception(type(result), result, result.__traceback__))}")
                 continue
             
             child_node = result
@@ -266,7 +274,7 @@ class TreeAgentLoop(AgentLoopBase):
             else:
                 next_layer.append(child_node)
         
-        logger.debug(f"[TreeAgentLoop._expand_layer] Results: {len(next_layer)} continuing, {len(new_leaves)} terminal, {failed_expansions} failed")
+        logger.info(f"[TreeAgentLoop._expand_layer] Results: {len(next_layer)} continuing, {len(new_leaves)} terminal, {failed_expansions} failed")
         
         return next_layer, new_leaves
     
@@ -282,49 +290,64 @@ class TreeAgentLoop(AgentLoopBase):
         branch_request_id = f"{parent_node.node_id}_b{branch_idx}"
         metrics = {}
         
-        # LLM generation with parent prefix sharing
-        with simple_timer("generate", metrics):
-            response_ids = await self._generate_with_prefix(
-                request_id=branch_request_id,
-                parent_request_id=parent_node.node_id,
-                prompt_ids=parent_node.prompt_ids,
-                sampling_params=sampling_params
+        try:
+            # LLM generation with parent prefix sharing
+            with simple_timer("generate", metrics):
+                response_ids = await self._generate_with_prefix(
+                    request_id=branch_request_id,
+                    parent_request_id=parent_node.node_id,
+                    prompt_ids=parent_node.prompt_ids,
+                    sampling_params=sampling_params
+                )
+            
+            logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} generated {len(response_ids)} tokens")
+            
+            # Update prompt and mask
+            new_prompt_ids = parent_node.prompt_ids + response_ids
+            new_response_mask = parent_node.response_mask + [1] * len(response_ids)
+            
+            # Parse tool calls
+            with simple_timer("parse_tools", metrics):
+                _, tool_calls = await self.tool_parser.extract_tool_calls(response_ids)
+            
+            logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} found {len(tool_calls)} tool calls")
+            
+            # Execute tools if any
+            tool_response_ids = []
+            if tool_calls:
+                with simple_timer("execute_tools", metrics):
+                    tool_responses = await self._execute_tools_parallel(tool_calls)
+                    if not any(isinstance(r, Exception) for r in tool_responses):
+                        tool_response_ids = await self._tokenize_tool_responses(tool_responses)
+                        new_prompt_ids += tool_response_ids
+                        new_response_mask += [0] * len(tool_response_ids)
+            
+            # Create child node
+            child_node = TreeNode(
+                node_id=branch_request_id,
+                prompt_ids=new_prompt_ids,
+                response_mask=new_response_mask,
+                depth=parent_node.depth + 1,
+                parent_id=parent_node.node_id,
+                branch_idx=branch_idx,
+                messages=[],  # Can be reconstructed if needed
+                is_terminal=len(tool_calls) == 0 or len(new_response_mask) >= self.response_length,
+                metrics=metrics,
+                user_turns=parent_node.user_turns + (1 if tool_calls else 0),
+                assistant_turns=parent_node.assistant_turns + 1,
             )
-        
-        # Update prompt and mask
-        new_prompt_ids = parent_node.prompt_ids + response_ids
-        new_response_mask = parent_node.response_mask + [1] * len(response_ids)
-        
-        # Parse tool calls
-        with simple_timer("parse_tools", metrics):
-            _, tool_calls = await self.tool_parser.extract_tool_calls(response_ids)
-        
-        # Execute tools if any
-        tool_response_ids = []
-        if tool_calls:
-            with simple_timer("execute_tools", metrics):
-                tool_responses = await self._execute_tools_parallel(tool_calls)
-                if not any(isinstance(r, Exception) for r in tool_responses):
-                    tool_response_ids = await self._tokenize_tool_responses(tool_responses)
-                    new_prompt_ids += tool_response_ids
-                    new_response_mask += [0] * len(tool_response_ids)
-        
-        # Create child node
-        child_node = TreeNode(
-            node_id=branch_request_id,
-            prompt_ids=new_prompt_ids,
-            response_mask=new_response_mask,
-            depth=parent_node.depth + 1,
-            parent_id=parent_node.node_id,
-            branch_idx=branch_idx,
-            messages=[],  # Can be reconstructed if needed
-            is_terminal=len(tool_calls) == 0 or len(new_response_mask) >= self.response_length,
-            metrics=metrics,
-            user_turns=parent_node.user_turns + (1 if tool_calls else 0),
-            assistant_turns=parent_node.assistant_turns + 1,
-        )
-        
-        return child_node
+            
+            logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} expansion complete: "
+                        f"is_terminal={child_node.is_terminal}, response_mask_len={len(child_node.response_mask)}")
+            
+            return child_node
+            
+        except Exception as e:
+            logger.error(f"[TreeAgentLoop._expand_branch] {branch_request_id} expansion failed at some step")
+            logger.error(f"[TreeAgentLoop._expand_branch] Parent: {parent_node.node_id}, depth={parent_node.depth}, "
+                        f"prompt_len={len(parent_node.prompt_ids)}, response_mask_len={len(parent_node.response_mask)}")
+            logger.error(f"[TreeAgentLoop._expand_branch] Error: {type(e).__name__}: {e}")
+            raise  # Re-raise to be caught by asyncio.gather
     
     async def _generate_with_prefix(
         self,
