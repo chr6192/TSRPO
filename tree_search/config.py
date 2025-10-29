@@ -24,7 +24,7 @@ class TreeSearchConfig:
     sibling_threshold: int = 2
     
     # Advantage 计算参数
-    advantage_mode: str = "grpo"  # 'grpo' | 'relative' | 'standard'
+    advantage_mode: str = "hierarchical_grpo"  # 'grpo' | 'hierarchical_grpo' | 'standard'
     temperature: float = 1.0
     prune_ratio: float = 0.5
     
@@ -39,6 +39,12 @@ class TreeSearchConfig:
     visualization_dir: Optional[str] = None
     viz_max_trees: int = 5
     viz_trigger: str = "after_advantage"  # 'after_rollout' | 'after_reward' | 'after_advantage' | 'all'
+    
+    # 内容显示配置
+    viz_show_content: bool = True  # 是否显示节点内容（responses）
+    viz_max_content_length: int = 200  # 节点内容最大显示长度（字符数）
+    viz_content_keep_head: int = 100  # 截断时保留的开头字符数
+    viz_content_keep_tail: int = 100  # 截断时保留的末尾字符数
     
     def to_dict(self) -> dict:
         """转换为字典"""

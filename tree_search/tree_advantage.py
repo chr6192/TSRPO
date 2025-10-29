@@ -98,7 +98,7 @@ def compute_tree_grpo_advantage(
     Returns:
         GRPO-style relative advantages
     """
-        token_level_rewards = data.batch["token_level_rewards"]
+    token_level_rewards = data.batch["token_level_rewards"]
     response_mask = data.batch["response_mask"]
     
     # Compute outcome rewards (scalar per trajectory)

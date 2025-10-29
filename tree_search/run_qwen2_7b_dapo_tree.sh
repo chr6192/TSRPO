@@ -62,7 +62,7 @@ max_tree_depth=2               # 树的最大深度（建议 2-3）
 tree_mode="full"                # 'full' 或 'best_only'（未实现）
 
 # Tree advantage 参数
-tree_advantage_mode="hierarchical_grpo"      # 'grpo' | 'relative' | 'standard'
+tree_advantage_mode="hierarchical_grpo"      # 'grpo' | 'hierarchical_grpo' | 'standard'
 tree_temperature=1.0            # 用于 relative mode
 tree_prune_ratio=0.5            # 用于 pruned/hybrid mode（未启用）
 
