@@ -163,7 +163,7 @@ def compute_hierarchical_tree_grpo_advantage(
     is_successful = (outcome_rewards > 0).float()
     
     tree_metadata_list = data.non_tensor_batch.get("__tree_metadata__", [])
-    if not tree_metadata_list:
+    if len(tree_metadata_list) == 0:
         logger.warning("[Hierarchical GRPO] No tree metadata, fallback to flat GRPO")
         return compute_tree_grpo_advantage(data, get_sibling_groups(data), None, norm_by_std)
     
@@ -439,15 +439,15 @@ def tree_advantage_stats(data: DataProto) -> dict:
     
     # Get tree metadata
     tree_metadata_list = data.non_tensor_batch.get("__tree_metadata__", [])
-    if tree_metadata_list:
+    if len(tree_metadata_list) > 0:
         total_leaves = sum(m.get("n_leaves", 0) for m in tree_metadata_list)
         max_depth = max(m.get("max_depth", 0) for m in tree_metadata_list)
-        n_branches = tree_metadata_list[0].get("n_branches", 0) if tree_metadata_list else 0
+        n_branches = tree_metadata_list[0].get("n_branches", 0) if len(tree_metadata_list) > 0 else 0
         
         stats.update({
             "tree/n_trees": len(tree_metadata_list),
             "tree/total_leaves": total_leaves,
-            "tree/avg_leaves_per_tree": total_leaves / len(tree_metadata_list) if tree_metadata_list else 0,
+            "tree/avg_leaves_per_tree": total_leaves / len(tree_metadata_list) if len(tree_metadata_list) > 0 else 0,
             "tree/max_depth": max_depth,
             "tree/n_branches": n_branches,
         })

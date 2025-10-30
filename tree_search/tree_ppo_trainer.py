@@ -279,7 +279,7 @@ class TreePPOTrainer(RayPPOTrainer):
             return
         
         try:
-            print(f"[TreePPOTrainer] Visualizing trees at {trigger} (step {step})")
+            logger.info(f"[TreePPOTrainer] Visualizing trees at {trigger} (step {step})")
             visualize_batch_trees(
                 data=data,
                 output_dir=tree_config.visualization_dir,
@@ -287,7 +287,7 @@ class TreePPOTrainer(RayPPOTrainer):
                 max_trees=tree_config.viz_max_trees,
             )
         except Exception as e:
-            print(f"[TreePPOTrainer] Visualization failed: {e}")
+            logger.error(f"[TreePPOTrainer] Visualization failed: {e}")
     
     def _compute_tree_aware_advantage(self, data: DataProto) -> DataProto:
         """
@@ -315,7 +315,7 @@ class TreePPOTrainer(RayPPOTrainer):
         
         if not has_tree_structure:
             # Fall back to standard advantage computation
-            print("[TreePPOTrainer] No tree structure found, using standard advantage computation")
+            logger.info("[TreePPOTrainer] No tree structure found, using standard advantage computation")
             from verl.trainer.ppo.ray_trainer import compute_advantage
             return compute_advantage(
                 data=data,
@@ -325,7 +325,7 @@ class TreePPOTrainer(RayPPOTrainer):
                 config=self.config.algorithm,
             )
         
-        print(f"[TreePPOTrainer] Computing tree-aware advantages with mode={tree_config.advantage_mode}")
+        logger.info(f"[TreePPOTrainer] Computing tree-aware advantages with mode={tree_config.advantage_mode}")
         
         # Use tree-aware advantage computation
         data = compute_tree_aware_advantage(
@@ -347,6 +347,9 @@ class TreePPOTrainer(RayPPOTrainer):
         potential conflicts with the inference engine.
         """
         from tree_search.config import get_tree_config
+        import logging
+        
+        logger = logging.getLogger(__name__)
         
         # Get current tree config
         tree_config = get_tree_config()
@@ -359,18 +362,43 @@ class TreePPOTrainer(RayPPOTrainer):
             tree_config.n_branches = 1
             # Keep enabled=True so TreeAgentLoop still uses the config
             
-            print(f"[TreePPOTrainer] Validation: temporarily set n_branches=1 (was {original_n_branches})")
+            logger.info(f"[TreePPOTrainer] ================================================")
+            logger.info(f"[TreePPOTrainer] ENTERING VALIDATION MODE")
+            logger.info(f"[TreePPOTrainer] ================================================")
+            logger.info(f"[TreePPOTrainer] Temporarily set n_branches=1 (was {original_n_branches})")
+            logger.info(f"[TreePPOTrainer] Tree expansion effectively disabled for validation")
+            logger.info(f"[TreePPOTrainer] TreeAgentLoop will generate single trajectories")
+            logger.info(f"[TreePPOTrainer] ================================================")
+            
+            logger.info(f"[TreePPOTrainer] Starting validation with n_branches=1")
             
             # Run validation with single-trajectory rollout
             val_metrics = self._validate()
             
+            print(f"[TreePPOTrainer] Validation completed successfully")
+            logger.info(f"[TreePPOTrainer] Validation metrics: {val_metrics}")
+            
             return val_metrics
+            
+        except Exception as e:
+            logger.error(f"[TreePPOTrainer] ================================================")
+            logger.error(f"[TreePPOTrainer] VALIDATION FAILED")
+            logger.error(f"[TreePPOTrainer] ================================================")
+            logger.error(f"[TreePPOTrainer] Exception type: {type(e).__name__}")
+            logger.error(f"[TreePPOTrainer] Exception message: {e}")
+            logger.error(f"[TreePPOTrainer] Validation failed: {type(e).__name__}: {e}")
+            raise
             
         finally:
             # Restore original tree config
             tree_config.n_branches = original_n_branches
             tree_config.enabled = original_enabled
-            print(f"[TreePPOTrainer] Validation complete: restored n_branches={original_n_branches}")
+            logger.info(f"[TreePPOTrainer] ================================================")
+            logger.info(f"[TreePPOTrainer] EXITING VALIDATION MODE")
+            logger.info(f"[TreePPOTrainer] ================================================")
+            logger.info(f"[TreePPOTrainer] Restored n_branches={original_n_branches}, enabled={original_enabled}")
+            logger.info(f"[TreePPOTrainer] ================================================")
+            logger.info(f"[TreePPOTrainer] Restored tree config: n_branches={original_n_branches}")
     
     def fit(self):
         """

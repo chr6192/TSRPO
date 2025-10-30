@@ -224,6 +224,14 @@ class TreeAgentLoopWorker:
         **kwargs,
     ) -> _InternalAgentLoopOutput:
         """Run agent loop and pad the output."""
+        is_validation = trajectory.get("validate", False)
+        sample_idx = trajectory.get("sample_index", -1)
+        
+        logger.info(f"[TreeAgentLoopWorker._run_agent_loop] Starting agent loop for sample {sample_idx}")
+        logger.info(f"[TreeAgentLoopWorker._run_agent_loop]   Agent: {agent_name}")
+        logger.info(f"[TreeAgentLoopWorker._run_agent_loop]   Validation mode: {is_validation}")
+        logger.info(f"[TreeAgentLoopWorker._run_agent_loop]   Sampling params: {sampling_params}")
+        
         with rollout_trace_attr(
             step=trajectory["step"],
             sample_index=trajectory["sample_index"],
@@ -236,6 +244,7 @@ class TreeAgentLoopWorker:
             )
 
             agent_loop_config = _agent_loop_registry[agent_name]
+            logger.debug(f"[TreeAgentLoopWorker._run_agent_loop] Instantiating {agent_name}...")
             agent_loop = hydra.utils.instantiate(
                 config=agent_loop_config,
                 trainer_config=_DummyConfig(config=self.config),
@@ -243,7 +252,20 @@ class TreeAgentLoopWorker:
                 tokenizer=self.tokenizer,
                 processor=self.processor,
             )
-            output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            
+            logger.debug(f"[TreeAgentLoopWorker._run_agent_loop] Running agent loop...")
+            try:
+                output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+                logger.info(f"[TreeAgentLoopWorker._run_agent_loop] Agent loop completed for sample {sample_idx}")
+                logger.info(f"[TreeAgentLoopWorker._run_agent_loop]   Prompt tokens: {len(output.prompt_ids)}")
+                logger.info(f"[TreeAgentLoopWorker._run_agent_loop]   Response tokens: {len(output.response_ids)}")
+                logger.info(f"[TreeAgentLoopWorker._run_agent_loop]   Response mask length: {len(output.response_mask)}")
+            except Exception as e:
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Agent loop FAILED for sample {sample_idx}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop]   Agent: {agent_name}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop]   Validation: {is_validation}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop]   Exception: {type(e).__name__}: {e}")
+                raise
 
             # Pad prompt and response - with edge case handling for empty sequences
             self.tokenizer.padding_side = "left"
@@ -276,11 +298,26 @@ class TreeAgentLoopWorker:
             )
             # Handle edge case: tokenizer.pad should return tensor, not list
             if not isinstance(response_output["input_ids"], torch.Tensor):
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] ===============================================")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] CRITICAL: tokenizer.pad returned non-tensor!")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] ===============================================")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Sample index: {sample_idx}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Agent name: {agent_name}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Validation mode: {is_validation}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Response IDs type: {type(output.response_ids)}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Response IDs length: {len(output.response_ids)}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Response IDs content: {output.response_ids[:50] if len(output.response_ids) > 0 else '(empty)'}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Tokenizer.pad returned: {type(response_output['input_ids'])}")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] ")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] This indicates TreeAgentLoop returned empty response_ids")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] Review TreeAgentLoop logs above for root cause")
+                logger.error(f"[TreeAgentLoopWorker._run_agent_loop] ===============================================")
                 raise ValueError(
                     f"tokenizer.pad returned {type(response_output['input_ids'])} instead of torch.Tensor "
                     f"for response_ids (length={len(output.response_ids)}). "
                     f"This likely indicates TreeAgentLoop generated empty or invalid response_ids. "
-                    f"Check if tree expansion is working correctly during validation."
+                    f"Check if tree expansion is working correctly during validation. "
+                    f"Sample: {sample_idx}, Agent: {agent_name}, Validation: {is_validation}"
                 )
             if response_output["input_ids"].dim() == 1:
                 response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)

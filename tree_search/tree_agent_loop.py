@@ -170,23 +170,42 @@ class TreeAgentLoop(AgentLoopBase):
         if not all_leaves:
             # Fallback: root is the only trajectory
             # CRITICAL: root has no response yet, we must generate one to satisfy AgentLoop contract
-            logger.error(f"[TreeAgentLoop] No leaves generated in tree expansion!")
-            logger.error(f"[TreeAgentLoop] Root node has {len(root.response_mask)} response tokens (should have at least 1)")
+            logger.error(f"[TreeAgentLoop] ===============================================")
+            logger.error(f"[TreeAgentLoop] CRITICAL: No leaves generated in tree expansion!")
+            logger.error(f"[TreeAgentLoop] ===============================================")
+            logger.error(f"[TreeAgentLoop] Root node has {len(root.response_mask)} response tokens (expected: at least 1)")
             logger.error(f"[TreeAgentLoop] This means ALL expansion attempts failed in layer 0")
-            logger.error(f"[TreeAgentLoop] Attempted to expand with n_branches={get_tree_config().n_branches if get_tree_config().enabled else self.n_branches}")
-            logger.error(f"[TreeAgentLoop] Generating emergency response from root to satisfy AgentLoop contract")
+            logger.error(f"[TreeAgentLoop] Tree config - enabled: {get_tree_config().enabled}, n_branches: {get_tree_config().n_branches if get_tree_config().enabled else self.n_branches}")
+            logger.error(f"[TreeAgentLoop] Sampling params: {sampling_params}")
+            logger.error(f"[TreeAgentLoop] Root prompt length: {len(root.prompt_ids)} tokens")
+            logger.error(f"[TreeAgentLoop] Total layers attempted: {layer_idx}")
+            logger.error(f"[TreeAgentLoop] Server manager: {type(self.server_manager).__name__}")
+            logger.error(f"[TreeAgentLoop] ")
+            logger.error(f"[TreeAgentLoop] Attempting EMERGENCY generation from root...")
+            logger.error(f"[TreeAgentLoop] ===============================================")
             
             # Generate at least one response from root to avoid empty response_ids
             try:
+                logger.info(f"[TreeAgentLoop] Calling _expand_branch for emergency generation...")
                 child = await self._expand_branch(root, 0, sampling_params, {"parent_node": root, "branch_idx": 0})
                 all_leaves = [child]
                 all_nodes.append(child)  # CRITICAL: Add child to all_nodes to maintain invariant (all_leaves ⊆ all_nodes)
-                logger.info(f"[TreeAgentLoop] Emergency generation successful: {len(child.response_mask)} response tokens")
+                logger.info(f"[TreeAgentLoop] ✓ Emergency generation SUCCESSFUL!")
+                logger.info(f"[TreeAgentLoop]   Response tokens: {len(child.response_mask)}")
+                logger.info(f"[TreeAgentLoop]   Total tokens: {len(child.prompt_ids)}")
             except Exception as e:
-                logger.error(f"[TreeAgentLoop] Emergency generation failed: {type(e).__name__}: {e}")
-                logger.error(f"[TreeAgentLoop] Emergency generation traceback:\n{''.join(traceback.format_exception(type(e), e, e.__traceback__))}")
+                logger.error(f"[TreeAgentLoop] ===============================================")
+                logger.error(f"[TreeAgentLoop] ✗ Emergency generation FAILED!")
+                logger.error(f"[TreeAgentLoop] ===============================================")
+                logger.error(f"[TreeAgentLoop] This is a CRITICAL failure - LLM generation is completely broken")
+                logger.error(f"[TreeAgentLoop] Exception type: {type(e).__name__}")
+                logger.error(f"[TreeAgentLoop] Exception message: {e}")
+                logger.error(f"[TreeAgentLoop] Full traceback:")
+                logger.error(''.join(traceback.format_exception(type(e), e, e.__traceback__)))
+                logger.error(f"[TreeAgentLoop] ")
+                logger.error(f"[TreeAgentLoop] Returning root with EMPTY response - will cause downstream failure")
+                logger.error(f"[TreeAgentLoop] ===============================================")
                 # Last resort: return root anyway and let it fail with clear error
-                logger.error(f"[TreeAgentLoop] Returning root with empty response - this will cause ValueError in padding")
                 all_leaves = [root]
         
         logger.info(f"[TreeAgentLoop] Tree search completed: {len(all_leaves)} leaf trajectories from {layer_idx} layers")
@@ -255,21 +274,35 @@ class TreeAgentLoop(AgentLoopBase):
         
         logger.info(f"[TreeAgentLoop._expand_layer] Created {len(all_tasks)} expansion tasks ({terminated_nodes} nodes terminated)")
         
+        if len(all_tasks) == 0:
+            logger.warning(f"[TreeAgentLoop._expand_layer] No tasks created - all nodes terminated or no nodes to expand")
+            return [], []
+        
         # Execute all branches concurrently
+        logger.debug(f"[TreeAgentLoop._expand_layer] Starting concurrent execution of {len(all_tasks)} tasks...")
         with simple_timer("concurrent_expansion", metrics["total"]):
             results = await asyncio.gather(*all_tasks, return_exceptions=True)
+        logger.debug(f"[TreeAgentLoop._expand_layer] Concurrent execution completed in {metrics['total'].get('concurrent_expansion', 0):.2f}s")
         
         # Process results
         next_layer = []
         new_leaves = []
         failed_expansions = 0
+        exception_types = {}
         
         for idx, result in enumerate(results):
             if isinstance(result, Exception):
                 failed_expansions += 1
+                exc_type = type(result).__name__
+                exception_types[exc_type] = exception_types.get(exc_type, 0) + 1
+                
                 # Log full traceback for debugging
-                logger.error(f"[TreeAgentLoop._expand_layer] Branch expansion {idx} failed: {type(result).__name__}: {result}")
-                logger.error(f"[TreeAgentLoop._expand_layer] Full traceback:\n{''.join(traceback.format_exception(type(result), result, result.__traceback__))}")
+                logger.error(f"[TreeAgentLoop._expand_layer] -------- Branch {idx} FAILED --------")
+                logger.error(f"[TreeAgentLoop._expand_layer] Exception type: {exc_type}")
+                logger.error(f"[TreeAgentLoop._expand_layer] Exception message: {result}")
+                logger.error(f"[TreeAgentLoop._expand_layer] Full traceback:")
+                logger.error(''.join(traceback.format_exception(type(result), result, result.__traceback__)))
+                logger.error(f"[TreeAgentLoop._expand_layer] ------------------------------------")
                 continue
             
             child_node = result
@@ -278,7 +311,17 @@ class TreeAgentLoop(AgentLoopBase):
             else:
                 next_layer.append(child_node)
         
-        logger.info(f"[TreeAgentLoop._expand_layer] Results: {len(next_layer)} continuing, {len(new_leaves)} terminal, {failed_expansions} failed")
+        logger.info(f"[TreeAgentLoop._expand_layer] Expansion results:")
+        logger.info(f"[TreeAgentLoop._expand_layer]   ✓ Next layer nodes: {len(next_layer)}")
+        logger.info(f"[TreeAgentLoop._expand_layer]   ✓ Terminal (leaves): {len(new_leaves)}")
+        logger.info(f"[TreeAgentLoop._expand_layer]   ✗ Failed: {failed_expansions}")
+        if exception_types:
+            logger.info(f"[TreeAgentLoop._expand_layer]   Exception breakdown: {exception_types}")
+        
+        # Critical warning if all expansions failed
+        if failed_expansions > 0 and len(next_layer) == 0 and len(new_leaves) == 0:
+            logger.error(f"[TreeAgentLoop._expand_layer] CRITICAL: ALL {len(all_tasks)} expansion tasks FAILED!")
+            logger.error(f"[TreeAgentLoop._expand_layer] This will result in empty leaves and downstream failures")
         
         return next_layer, new_leaves
     
@@ -294,8 +337,16 @@ class TreeAgentLoop(AgentLoopBase):
         branch_request_id = f"{parent_node.node_id}_b{branch_idx}"
         metrics = {}
         
+        # Log detailed context before generation
+        logger.info(f"[TreeAgentLoop._expand_branch] Starting expansion for {branch_request_id}")
+        logger.info(f"[TreeAgentLoop._expand_branch]   Parent: {parent_node.node_id}, depth={parent_node.depth}")
+        logger.info(f"[TreeAgentLoop._expand_branch]   Prompt length: {len(parent_node.prompt_ids)} tokens")
+        logger.info(f"[TreeAgentLoop._expand_branch]   Response mask length: {len(parent_node.response_mask)} tokens")
+        logger.info(f"[TreeAgentLoop._expand_branch]   Sampling params: {sampling_params}")
+        
         try:
             # LLM generation with parent prefix sharing
+            logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} calling _generate_with_prefix...")
             with simple_timer("generate", metrics):
                 response_ids = await self._generate_with_prefix(
                     request_id=branch_request_id,
@@ -304,7 +355,16 @@ class TreeAgentLoop(AgentLoopBase):
                     sampling_params=sampling_params
                 )
             
-            logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} generated {len(response_ids)} tokens")
+            logger.info(f"[TreeAgentLoop._expand_branch] {branch_request_id} generated {len(response_ids)} tokens (time: {metrics.get('generate', 0):.2f}s)")
+            
+            # Check if generation produced empty result
+            if len(response_ids) == 0:
+                logger.error(f"[TreeAgentLoop._expand_branch] ERROR: {branch_request_id} generated EMPTY response_ids!")
+                logger.error(f"[TreeAgentLoop._expand_branch]   This is the root cause of downstream tokenizer.pad failure")
+                logger.error(f"[TreeAgentLoop._expand_branch]   Prompt length: {len(parent_node.prompt_ids)}")
+                logger.error(f"[TreeAgentLoop._expand_branch]   Sampling params: {sampling_params}")
+                logger.error(f"[TreeAgentLoop._expand_branch]   Server manager type: {type(self.server_manager).__name__}")
+                raise ValueError(f"LLM generation returned empty response_ids for {branch_request_id}")
             
             # Update prompt and mask
             new_prompt_ids = parent_node.prompt_ids + response_ids
@@ -347,10 +407,17 @@ class TreeAgentLoop(AgentLoopBase):
             return child_node
             
         except Exception as e:
-            logger.error(f"[TreeAgentLoop._expand_branch] {branch_request_id} expansion failed at some step")
-            logger.error(f"[TreeAgentLoop._expand_branch] Parent: {parent_node.node_id}, depth={parent_node.depth}, "
-                        f"prompt_len={len(parent_node.prompt_ids)}, response_mask_len={len(parent_node.response_mask)}")
-            logger.error(f"[TreeAgentLoop._expand_branch] Error: {type(e).__name__}: {e}")
+            logger.error(f"[TreeAgentLoop._expand_branch] ======== EXPANSION FAILED ========")
+            logger.error(f"[TreeAgentLoop._expand_branch] Branch ID: {branch_request_id}")
+            logger.error(f"[TreeAgentLoop._expand_branch] Parent: {parent_node.node_id}, depth={parent_node.depth}")
+            logger.error(f"[TreeAgentLoop._expand_branch] Prompt length: {len(parent_node.prompt_ids)} tokens")
+            logger.error(f"[TreeAgentLoop._expand_branch] Response mask length: {len(parent_node.response_mask)} tokens")
+            logger.error(f"[TreeAgentLoop._expand_branch] Sampling params: {sampling_params}")
+            logger.error(f"[TreeAgentLoop._expand_branch] Exception type: {type(e).__name__}")
+            logger.error(f"[TreeAgentLoop._expand_branch] Exception message: {e}")
+            logger.error(f"[TreeAgentLoop._expand_branch] Full traceback:")
+            logger.error(''.join(traceback.format_exception(type(e), e, e.__traceback__)))
+            logger.error(f"[TreeAgentLoop._expand_branch] ===================================")
             raise  # Re-raise to be caught by asyncio.gather
     
     async def _generate_with_prefix(
@@ -366,21 +433,41 @@ class TreeAgentLoop(AgentLoopBase):
         Note: This assumes server_manager has been extended to support parent_request_id.
         For now, falls back to standard generate if not available.
         """
-        # Check if server_manager supports prefix sharing
-        if hasattr(self.server_manager, 'generate_with_parent'):
-            return await self.server_manager.generate_with_parent(
-                request_id=request_id,
-                parent_request_id=parent_request_id,
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-            )
-        else:
-            # Fallback to standard generation
-            return await self.server_manager.generate(
-                request_id=request_id,
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-            )
+        logger.debug(f"[TreeAgentLoop._generate_with_prefix] Calling LLM generation for {request_id}")
+        logger.debug(f"[TreeAgentLoop._generate_with_prefix]   Parent request: {parent_request_id}")
+        logger.debug(f"[TreeAgentLoop._generate_with_prefix]   Prompt tokens: {len(prompt_ids)}")
+        logger.debug(f"[TreeAgentLoop._generate_with_prefix]   Params: temperature={sampling_params.get('temperature')}, top_p={sampling_params.get('top_p')}")
+        
+        try:
+            # Check if server_manager supports prefix sharing
+            if hasattr(self.server_manager, 'generate_with_parent'):
+                logger.debug(f"[TreeAgentLoop._generate_with_prefix] Using generate_with_parent (prefix sharing enabled)")
+                response_ids = await self.server_manager.generate_with_parent(
+                    request_id=request_id,
+                    parent_request_id=parent_request_id,
+                    prompt_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                )
+            else:
+                logger.debug(f"[TreeAgentLoop._generate_with_prefix] Using standard generate (no prefix sharing)")
+                response_ids = await self.server_manager.generate(
+                    request_id=request_id,
+                    prompt_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                )
+            
+            logger.debug(f"[TreeAgentLoop._generate_with_prefix] Generated {len(response_ids)} tokens for {request_id}")
+            return response_ids
+            
+        except Exception as e:
+            logger.error(f"[TreeAgentLoop._generate_with_prefix] LLM generation FAILED for {request_id}")
+            logger.error(f"[TreeAgentLoop._generate_with_prefix]   Error type: {type(e).__name__}")
+            logger.error(f"[TreeAgentLoop._generate_with_prefix]   Error message: {e}")
+            logger.error(f"[TreeAgentLoop._generate_with_prefix]   Prompt length: {len(prompt_ids)}")
+            logger.error(f"[TreeAgentLoop._generate_with_prefix]   Sampling params: {sampling_params}")
+            logger.error(f"[TreeAgentLoop._generate_with_prefix] Traceback:")
+            logger.error(''.join(traceback.format_exception(type(e), e, e.__traceback__)))
+            raise
     
     async def _execute_tools_parallel(self, tool_calls: list) -> list[dict]:
         """Execute multiple tools in parallel."""
