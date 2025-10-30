@@ -28,8 +28,8 @@ tool_config_path=$DATA_ROOT/retool/sandbox_fusion_tool_config.yaml
 dapo_math_17k=$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k
 aime_2024=$DATA_ROOT/dataset/BytedTsinghua-SIA/AIME_2024
 
-# model_path=$HDFS_ROOT/checkpoint/retool-sft-qwen3-8b/global_step_186/huggingface
-model_path=$HDFS_ROOT/models/Qwen3-0.6B
+model_path=$HDFS_ROOT/checkpoint/retool-sft-qwen3-8b/global_step_186/huggingface
+#model_path=$HDFS_ROOT/models/Qwen3-0.6B
 
 train_files="['$dapo_math_17k']"
 test_files="['$aime_2024']"
