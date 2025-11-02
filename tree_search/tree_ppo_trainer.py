@@ -73,7 +73,7 @@ class TreePPOTrainer(RayPPOTrainer):
             device_name=device_name,
         )
         
-        print("[TreePPOTrainer] Initialized tree-aware PPO trainer")
+        logger.info("[TreePPOTrainer] Initialized tree-aware PPO trainer")
     
     def init_workers(self):
         """
@@ -180,7 +180,7 @@ class TreePPOTrainer(RayPPOTrainer):
         # For validation, we'll temporarily set n_branches=1 to disable tree expansion
         self.async_rollout_mode = False
         if self.config.actor_rollout_ref.rollout.mode == "async":
-            print("[TreePPOTrainer] Creating TreeAgentLoopManager...")
+            logger.info("[TreePPOTrainer] Creating TreeAgentLoopManager...")
             self.async_rollout_mode = True
             
             self.async_rollout_manager = TreeAgentLoopManager(
@@ -188,8 +188,8 @@ class TreePPOTrainer(RayPPOTrainer):
                 worker_group=self.actor_rollout_wg,
                 rm_wg=self.rm_wg
             )
-            print("[TreePPOTrainer] TreeAgentLoopManager initialized")
-            print("[TreePPOTrainer] Note: Validation will use n_branches=1 (no tree expansion)")
+            logger.info("[TreePPOTrainer] TreeAgentLoopManager initialized")
+            logger.info("[TreePPOTrainer] Note: Validation will use n_branches=1 (no tree expansion)")
     
     def _handle_tree_rollout_expansion(
         self, 
@@ -225,7 +225,7 @@ class TreePPOTrainer(RayPPOTrainer):
             )
         
         expansion_factor = output_size // original_size
-        print(f"[TreePPOTrainer] Expanding batch: {original_size} -> {output_size} "
+        logger.info(f"[TreePPOTrainer] Expanding batch: {original_size} -> {output_size} "
               f"(factor={expansion_factor})")
         
         # Expand original batch to match tree rollout output
@@ -243,13 +243,13 @@ class TreePPOTrainer(RayPPOTrainer):
             if original_uids is not None and output_uids is not None:
                 # Verify that uids match (same tree should have same uid)
                 # TreeAgentLoopWorker should have already set this correctly
-                print(f"[TreePPOTrainer] UID verification: "
+                logger.debug(f"[TreePPOTrainer] UID verification: "
                       f"original={original_uids[:3]}, output={output_uids[:3]}")
         
         # Add tree metadata for advantage computation
         if "tree_structure" in gen_batch_output.non_tensor_batch:
             tree_structures = gen_batch_output.non_tensor_batch["tree_structure"]
-            print(f"[TreePPOTrainer] Tree structures available: {len(tree_structures)} samples")
+            logger.debug(f"[TreePPOTrainer] Tree structures available: {len(tree_structures)} samples")
         
         return expanded_batch, gen_batch_output
     
@@ -375,7 +375,7 @@ class TreePPOTrainer(RayPPOTrainer):
             # Run validation with single-trajectory rollout
             val_metrics = self._validate()
             
-            print(f"[TreePPOTrainer] Validation completed successfully")
+            logger.info(f"[TreePPOTrainer] Validation completed successfully")
             logger.info(f"[TreePPOTrainer] Validation metrics: {val_metrics}")
             
             return val_metrics
@@ -641,11 +641,11 @@ class TreePPOTrainer(RayPPOTrainer):
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     tracking.finish()
-                    print("[TreePPOTrainer] Training completed")
+                    logger.info("[TreePPOTrainer] Training completed")
                     return
         
         # Training completed
         progress_bar.close()
         tracking.finish()
-        print("[TreePPOTrainer] Training completed")
+        logger.info("[TreePPOTrainer] Training completed")
 

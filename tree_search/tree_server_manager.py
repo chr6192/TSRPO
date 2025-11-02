@@ -174,15 +174,16 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
         image_data: Optional[list[Any]] = None,
     ) -> list[int]:
         """
-        Generate with explicit parent for prefix sharing.
+        Generate with tree-aware server allocation for automatic prefix sharing.
         
-        This method should be called by tree agent loop to enable
-        cross-request prefix sharing. Falls back gracefully if backend
-        doesn't support it.
+        SGLang's RadixAttention automatically detects and reuses KV cache for
+        matching prefixes within the same server. Our tree-aware server selection
+        ensures parent-child nodes are allocated to the same server, enabling
+        automatic prefix sharing without explicit parent_request_id parameter.
         
         Args:
             request_id: Current request ID
-            parent_request_id: Parent request ID for prefix sharing
+            parent_request_id: Parent request ID (used for tree routing, not passed to SGLang)
             prompt_ids: Input token IDs
             sampling_params: Sampling parameters
             image_data: Optional image data for multi-modal models
@@ -190,7 +191,7 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
         Returns:
             Generated token IDs
         """
-        # Register this node before generation
+        # Register this node before generation (for our routing logic)
         if parent_request_id:
             parent_metadata = self.tree_metadata.get(parent_request_id)
             if parent_metadata:
@@ -202,34 +203,24 @@ class TreeAwareLLMServerManager(AsyncLLMServerManager):
                 )
         
         # Choose server with tree-aware strategy
+        # This ensures parent-child requests go to the same server for prefix reuse
         server = self._choose_server_for_tree(request_id)
         
-        # Try to use parent-aware generation if supported (SGLang with prefix caching)
-        try:
-            # SGLang supports parent_request_id for prefix sharing
-            # Reference: https://github.com/sgl-project/sglang
-            output = await server.generate.remote(
-                request_id=request_id,
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-                image_data=image_data,
-                # SGLang-specific parameters for prefix sharing
-                # Note: These may not be supported by all backends
-                parent_request_id=parent_request_id,
-            )
-            logger.debug(f"Generated with parent prefix sharing: {request_id} -> {parent_request_id}")
-            return output.token_ids  # Return token IDs, not TokenOutput object
-        except (TypeError, AttributeError) as e:
-            # Fallback: server doesn't support parent_request_id
-            # This is expected for non-SGLang backends
-            logger.debug(f"Parent prefix sharing not supported, using standard generation: {e}")
-            output = await server.generate.remote(
-                request_id=request_id,
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-                image_data=image_data,
-            )
-            return output.token_ids  # Return token IDs, not TokenOutput object
+        # Generate using standard SGLang API
+        # RadixAttention will automatically match prefixes within this server
+        output = await server.generate.remote(
+            request_id=request_id,
+            prompt_ids=prompt_ids,
+            sampling_params=sampling_params,
+            image_data=image_data,
+        )
+        
+        logger.debug(
+            f"Generated {len(output.token_ids)} tokens for {request_id} "
+            f"(parent={parent_request_id}, depth={self.tree_metadata.get(request_id).depth if request_id in self.tree_metadata else 'N/A'})"
+        )
+        
+        return output.token_ids  # Return token IDs, not TokenOutput object
     
     def get_tree_statistics(self) -> dict:
         """Get statistics about tree structure and server allocation."""
