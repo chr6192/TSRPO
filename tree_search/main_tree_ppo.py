@@ -21,8 +21,6 @@ from pprint import pprint
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
-from tree_search import TreeConfigManager
-
 
 def run_tree_ppo(config: DictConfig):
     """
@@ -286,18 +284,15 @@ def run_tree_ppo(config: DictConfig):
 @hydra.main(config_path="../verl/verl/trainer/config", config_name="ppo_trainer", version_base=None)
 def main(config: DictConfig):
     """
-    Main entry point with tree search configuration initialization.
+    Main entry point with tree search configuration.
     
     Args:
         config: Hydra configuration containing both verl and tree_search configs
-    """
-    # Initialize tree search configuration if present
-    if 'tree_search' in config:
-        tree_config_dict = OmegaConf.to_container(config.tree_search, resolve=True)
-        TreeConfigManager.initialize(tree_config_dict)
-    else:
-        TreeConfigManager.initialize()
     
+    Note:
+        TreeConfigManager initialization is automatically handled in TreeAgentLoop.init_class()
+        when workers are initialized. No manual initialization needed here.
+    """
     # Set agent_loop_config_path to register tree_agent
     # This is the official verl way to register custom agent loops
     # Each AgentLoopWorker will load this config on initialization

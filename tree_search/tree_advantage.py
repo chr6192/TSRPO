@@ -222,8 +222,27 @@ def compute_hierarchical_tree_grpo_advantage(
         leaf_paths = tree_metadata.get("leaf_paths", [])
         node_to_leaves = tree_metadata.get("node_to_leaves", {})
         
-        if not hierarchical_groups or not leaf_paths:
-            logger.warning(f"[Hierarchical GRPO] Tree {tree_idx} missing metadata, skipping")
+        # Handle single-leaf trees: use reward as advantage (no siblings to compare)
+        if not hierarchical_groups:
+            if n_leaves == 1:
+                logger.debug(f"[Hierarchical GRPO] Tree {tree_idx} has single leaf, using reward as advantage")
+                leaf_global_idx = sample_offset
+                token_len = int(response_mask[leaf_global_idx].sum().item())
+                if token_len > 0:
+                    # Directly use outcome reward as advantage (broadcasted across all tokens)
+                    token_advantages[leaf_global_idx, :token_len] = outcome_rewards[leaf_global_idx]
+                    monitor.total_leaves += 1
+                sample_offset += 1
+                continue
+            else:
+                # Multi-leaf tree without hierarchical_groups = real metadata issue
+                logger.warning(f"[Hierarchical GRPO] Tree {tree_idx} has {n_leaves} leaves but missing hierarchical_groups, skipping")
+                sample_offset += n_leaves
+                monitor.record_skipped_tree()
+                continue
+        
+        if not leaf_paths:
+            logger.warning(f"[Hierarchical GRPO] Tree {tree_idx} missing leaf_paths, skipping")
             sample_offset += n_leaves
             monitor.record_skipped_tree()
             continue

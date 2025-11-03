@@ -105,11 +105,28 @@ class TreeAgentLoop(AgentLoopBase):
         cls.tool_schemas = [tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for tool in tool_list]
         cls.tool_parser = ToolParser.get_tool_parser(config.actor_rollout_ref.rollout.multi_turn.format, cls.tokenizer)
         
-        # Tree-specific parameters from TreeConfigManager
-        tree_config = get_tree_config()
-        cls.n_branches = tree_config.n_branches
-        cls.max_tree_depth = tree_config.max_tree_depth
-        cls.tree_mode = tree_config.tree_mode
+        # Tree-specific parameters - directly from config (no global singleton needed)
+        # config.tree_search is automatically serialized and passed to worker processes by Ray
+        from tree_search.config import TreeConfigManager
+        from omegaconf import OmegaConf
+        
+        if hasattr(config, 'tree_search') and config.tree_search:
+            # Initialize TreeConfigManager from config (works in both main and worker processes)
+            tree_config_dict = OmegaConf.to_container(config.tree_search, resolve=True)
+            TreeConfigManager.initialize(tree_config_dict)
+            
+            cls.n_branches = config.tree_search.get('n_branches', 1)
+            cls.max_tree_depth = config.tree_search.get('max_tree_depth', 1)
+            cls.tree_mode = config.tree_search.get('tree_mode', 'full')
+            logger.info(f"[TreeAgentLoop.init_class] Initialized tree config from config.tree_search: "
+                       f"n_branches={cls.n_branches}, max_tree_depth={cls.max_tree_depth}, tree_mode={cls.tree_mode}")
+        else:
+            # Fallback: use default values
+            TreeConfigManager.initialize()
+            cls.n_branches = 1
+            cls.max_tree_depth = 1
+            cls.tree_mode = 'full'
+            logger.warning("[TreeAgentLoop.init_class] No config.tree_search found, using defaults: n_branches=1")
         
         cls.prompt_length = config.actor_rollout_ref.rollout.prompt_length
         cls.response_length = config.actor_rollout_ref.rollout.response_length
