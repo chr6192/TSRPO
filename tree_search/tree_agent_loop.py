@@ -223,6 +223,12 @@ class TreeAgentLoop(AgentLoopBase):
         # Build tree structure for multi-level credit assignment
         tree_structure = self._build_tree_structure(all_leaves, all_nodes, root.node_id)
         
+        # DEBUG: Log tree_structure generation
+        logger.info(f"[TreeAgentLoop.run] Generated tree_structure with keys: {list(tree_structure.keys())}")
+        logger.info(f"[TreeAgentLoop.run]   n_leaves: {tree_structure.get('n_leaves', 'MISSING')}")
+        logger.info(f"[TreeAgentLoop.run]   hierarchical_sibling_groups: {list(tree_structure.get('hierarchical_sibling_groups', {}).keys())}")
+        logger.info(f"[TreeAgentLoop.run]   leaf_paths length: {len(tree_structure.get('leaf_paths', []))}")
+        
         # Return the first trajectory as the main output, but include all trajectories
         # and tree structure in extra_fields for tree-aware processing
         main_output = trajectories[0]
@@ -790,18 +796,29 @@ class TreeAgentLoop(AgentLoopBase):
             all_nodes, leaves, node_to_leaves, parent_to_children
         )
         
+        # DEBUG: Log hierarchical_sibling_groups generation
+        logger.info(f"[_build_tree_structure] hierarchical_sibling_groups: {hierarchical_sibling_groups}")
+        logger.info(f"[_build_tree_structure]   all_nodes count: {len(all_nodes)}, leaves count: {len(leaves)}")
+        logger.info(f"[_build_tree_structure]   parent_to_children: {parent_to_children}")
+        
         # 5. Build path information for each leaf (for turn-level advantage assignment)
         leaf_paths = []
         for leaf in leaves:
             path_info = self._build_leaf_path_info(leaf, all_nodes_dict)
             
             # Store complete metadata for accurate token mapping and truncation detection
-            leaf_paths.append({
+            leaf_path_entry = {
                 "path": path_info,  # Token boundaries for each node in the path
                 "prompt_len": len(leaf.prompt_ids) - len(leaf.response_mask),  # Initial prompt length
                 "original_response_len": len(leaf.response_mask),  # Response length before truncation
                 "original_total_len": len(leaf.prompt_ids),  # Total length before truncation
-            })
+            }
+            leaf_paths.append(leaf_path_entry)
+            
+            # DEBUG: Log first leaf path info
+            if len(leaf_paths) == 1:
+                logger.info(f"[_build_tree_structure] First leaf path: prompt_len={leaf_path_entry['prompt_len']}, "
+                           f"original_response_len={leaf_path_entry['original_response_len']}, path_nodes={len(path_info)}")
         
         # 6. Get actual n_branches used
         current_tree_config = get_tree_config()

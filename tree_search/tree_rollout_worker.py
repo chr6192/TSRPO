@@ -146,7 +146,11 @@ class TreeAgentLoopWorker:
                 trajectories = output.extra_fields.get("trajectories", [])
                 tree_structure = output.extra_fields.get("tree_structure", {})
                 
+                # DEBUG: Log received tree_structure
                 logger.info(f"[TreeAgentLoopWorker] Sample {sample_idx}: expanding {len(trajectories)} trajectories")
+                logger.info(f"[TreeAgentLoopWorker]   tree_structure keys: {list(tree_structure.keys())}")
+                logger.info(f"[TreeAgentLoopWorker]   hierarchical_sibling_groups: {'YES' if tree_structure.get('hierarchical_sibling_groups') else 'NO'}")
+                logger.info(f"[TreeAgentLoopWorker]   leaf_paths: {'YES' if tree_structure.get('leaf_paths') else 'NO'}")
                 
                 # Pad each trajectory and propagate metadata
                 for traj_idx, traj in enumerate(trajectories):
@@ -204,6 +208,11 @@ class TreeAgentLoopWorker:
                 trajectory_indices.append(-1)
         
         if any(is_tree_flags):
+            # DEBUG: Log tree_structures being added
+            logger.info(f"[TreeAgentLoopWorker] Adding tree metadata: {len(tree_structures)} entries")
+            for i, ts in enumerate(tree_structures[:3]):  # Log first 3
+                logger.info(f"[TreeAgentLoopWorker]   Entry {i}: keys={list(ts.keys())}, is_empty={len(ts)==0}")
+            
             # 统一使用 __tree_metadata__, __is_tree_search__, __sample_to_tree_map__ 键名
             data.non_tensor_batch["__tree_metadata__"] = np.array(tree_structures, dtype=object)
             data.non_tensor_batch["__is_tree_search__"] = np.array(is_tree_flags, dtype=bool)

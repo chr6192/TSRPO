@@ -163,6 +163,18 @@ def compute_hierarchical_tree_grpo_advantage(
     is_successful = (outcome_rewards > 0).float()
     
     tree_metadata_list = data.non_tensor_batch.get("__tree_metadata__", [])
+    
+    # DEBUG: Log received tree metadata
+    logger.info(f"[Hierarchical GRPO] Received tree_metadata_list with {len(tree_metadata_list)} entries")
+    if len(tree_metadata_list) > 0:
+        for i in range(min(3, len(tree_metadata_list))):
+            meta = tree_metadata_list[i]
+            logger.info(f"[Hierarchical GRPO]   Entry {i}: type={type(meta)}, keys={list(meta.keys()) if isinstance(meta, dict) else 'N/A'}")
+            if isinstance(meta, dict):
+                logger.info(f"[Hierarchical GRPO]     n_leaves={meta.get('n_leaves', 'MISSING')}")
+                logger.info(f"[Hierarchical GRPO]     hierarchical_sibling_groups={bool(meta.get('hierarchical_sibling_groups'))}")
+                logger.info(f"[Hierarchical GRPO]     leaf_paths={bool(meta.get('leaf_paths'))}")
+    
     if len(tree_metadata_list) == 0:
         logger.warning("[Hierarchical GRPO] No tree metadata, fallback to flat GRPO")
         return compute_tree_grpo_advantage(data, get_sibling_groups(data), None, norm_by_std)
