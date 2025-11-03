@@ -17,6 +17,7 @@ import numpy as np
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
 from verl.experimental.agent_loop.tool_parser import ToolParser
+from verl.tools.schemas import ToolResponse
 from verl.tools.utils.tool_registry import initialize_tools_from_config
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
@@ -65,6 +66,12 @@ class TreeNode:
     
     assistant_turns: int = 0
     """Number of assistant turns."""
+    
+    tool_rewards: list[float] = field(default_factory=list)
+    """Tool rewards collected during this branch."""
+    
+    image_data: Optional[Any] = None
+    """Multi-modal image data (if any tools return images)."""
 
 
 @register("tree_agent")
@@ -376,15 +383,54 @@ class TreeAgentLoop(AgentLoopBase):
             
             logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} found {len(tool_calls)} tool calls")
             
-            # Execute tools if any
+            # Execute tools if any (following ToolAgentLoop pattern)
             tool_response_ids = []
+            child_tool_rewards = list(parent_node.tool_rewards)  # Inherit parent's rewards
+            child_image_data = parent_node.image_data
+            new_images_this_turn = []
+            
             if tool_calls:
                 with simple_timer("execute_tools", metrics):
-                    tool_responses = await self._execute_tools_parallel(tool_calls)
-                    if not any(isinstance(r, Exception) for r in tool_responses):
-                        tool_response_ids = await self._tokenize_tool_responses(tool_responses)
-                        new_prompt_ids += tool_response_ids
-                        new_response_mask += [0] * len(tool_response_ids)
+                    responses = await self._execute_tools_parallel(tool_calls)
+                    
+                    # Process tool responses (following ToolAgentLoop pattern)
+                    tool_responses_list = []
+                    for tool_response, tool_reward, tool_metrics in responses:
+                        tool_responses_list.append(tool_response)
+                        
+                        # Collect tool rewards
+                        if tool_reward is not None:
+                            child_tool_rewards.append(tool_reward)
+                        
+                        # Handle image data (following ToolAgentLoop pattern)
+                        if tool_response.image:
+                            if child_image_data is None:
+                                child_image_data = []
+                            elif not isinstance(child_image_data, list):
+                                child_image_data = [child_image_data]
+                            
+                            # Add new image data
+                            if isinstance(tool_response.image, list):
+                                for img in tool_response.image:
+                                    if img is not None:
+                                        child_image_data.append(img)
+                                        new_images_this_turn.append(img)
+                            else:
+                                if tool_response.image is not None:
+                                    child_image_data.append(tool_response.image)
+                                    new_images_this_turn.append(tool_response.image)
+                        
+                        # Handle video data
+                        if tool_response.video:
+                            logger.warning("Tool returned video data, but TreeAgentLoop doesn't fully support video yet")
+                    
+                    # Tokenize tool responses
+                    tool_response_ids = await self._tokenize_tool_responses(
+                        tool_responses_list, 
+                        image_data=new_images_this_turn if new_images_this_turn else None
+                    )
+                    new_prompt_ids += tool_response_ids
+                    new_response_mask += [0] * len(tool_response_ids)
             
             # Create child node
             child_node = TreeNode(
@@ -399,6 +445,8 @@ class TreeAgentLoop(AgentLoopBase):
                 metrics=metrics,
                 user_turns=parent_node.user_turns + (1 if tool_calls else 0),
                 assistant_turns=parent_node.assistant_turns + 1,
+                tool_rewards=child_tool_rewards,
+                image_data=child_image_data,
             )
             
             logger.debug(f"[TreeAgentLoop._expand_branch] {branch_request_id} expansion complete: "
@@ -469,13 +517,21 @@ class TreeAgentLoop(AgentLoopBase):
             logger.error(''.join(traceback.format_exception(type(e), e, e.__traceback__)))
             raise
     
-    async def _execute_tools_parallel(self, tool_calls: list) -> list[dict]:
-        """Execute multiple tools in parallel."""
+    async def _execute_tools_parallel(self, tool_calls: list) -> list[tuple[ToolResponse, float, dict]]:
+        """Execute multiple tools in parallel.
+        
+        Returns:
+            List of (ToolResponse, tool_reward, tool_metrics) tuples
+        """
         tasks = [self._call_tool(tc) for tc in tool_calls[:self.max_parallel_calls]]
         return await asyncio.gather(*tasks)
     
-    async def _call_tool(self, tool_call) -> dict:
-        """Execute a single tool call."""
+    async def _call_tool(self, tool_call) -> tuple[ToolResponse, float, dict]:
+        """Execute a single tool call.
+        
+        Returns:
+            (ToolResponse, tool_reward, tool_metrics): Aligned with ToolAgentLoop
+        """
         tool, instance_id = None, None
         try:
             tool_name = tool_call.name
@@ -485,34 +541,97 @@ class TreeAgentLoop(AgentLoopBase):
             # Get tool-specific kwargs (following ToolAgentLoop pattern)
             tool_specific_kwargs = self.tools_kwargs.get(tool_name, {})
             instance_id, _ = await tool.create(create_kwargs=tool_specific_kwargs.get("create_kwargs", {}))
-            tool_response, _, _ = await tool.execute(instance_id, tool_args)
+            tool_execution_response, tool_reward, tool_metrics = await tool.execute(instance_id, tool_args)
         except Exception as e:
-            logger.exception(f"Tool execution failed: {e}")
-            return e
+            logger.warning(f"Error when executing tool: {e}")
+            # Return error as ToolResponse (following ToolAgentLoop pattern)
+            return (
+                ToolResponse(
+                    text=f"Error when executing tool: {e}",
+                ),
+                0.0,
+                {},
+            )
         finally:
             if tool and instance_id:
                 await tool.release(instance_id)
         
-        # Truncate if needed
-        if len(tool_response) > self.max_tool_response_length:
+        # Extract and truncate text from ToolResponse (following ToolAgentLoop pattern)
+        tool_response_text = tool_execution_response.text
+        if tool_response_text and len(tool_response_text) > self.max_tool_response_length:
             if self.tool_response_truncate_side == "left":
-                tool_response = tool_response[:self.max_tool_response_length] + "...(truncated)"
+                tool_response_text = tool_response_text[:self.max_tool_response_length] + "...(truncated)"
             elif self.tool_response_truncate_side == "right":
-                tool_response = "(truncated)..." + tool_response[-self.max_tool_response_length:]
+                tool_response_text = "(truncated)..." + tool_response_text[-self.max_tool_response_length:]
             else:
                 length = self.max_tool_response_length // 2
-                tool_response = tool_response[:length] + "...(truncated)..." + tool_response[-length:]
+                tool_response_text = tool_response_text[:length] + "...(truncated)..." + tool_response_text[-length:]
         
-        return {"role": "tool", "content": tool_response}
+        # Create ToolResponse with truncated text (following ToolAgentLoop pattern)
+        tool_response_kwargs = {"text": tool_response_text}
+        
+        # Add multimedia data if present (following ToolAgentLoop pattern)
+        for attr_name in ["image", "video"]:
+            if hasattr(tool_execution_response, attr_name):
+                attr_value = getattr(tool_execution_response, attr_name)
+                if attr_value is not None:
+                    tool_response_kwargs[attr_name] = attr_value
+        
+        return ToolResponse(**tool_response_kwargs), tool_reward, tool_metrics
     
-    async def _tokenize_tool_responses(self, tool_responses: list[dict]) -> list[int]:
-        """Tokenize tool responses."""
-        tool_response_ids = await self.loop.run_in_executor(
-            None,
-            lambda: self.tokenizer.apply_chat_template(
-                tool_responses, add_generation_prompt=True, tokenize=True
-            ),
-        )
+    async def _tokenize_tool_responses(self, tool_responses: list[ToolResponse], image_data: Optional[Any] = None) -> list[int]:
+        """Tokenize tool responses.
+        
+        Args:
+            tool_responses: List of ToolResponse objects
+            image_data: Optional image data for multimodal processing
+            
+        Returns:
+            Token IDs for the tool responses
+        """
+        # Convert ToolResponse objects to message format
+        add_messages = []
+        for tool_response in tool_responses:
+            if tool_response.image or tool_response.video:
+                # Multi-modal content with structured format
+                if not getattr(self.processor, "image_processor", None):
+                    logger.warning(
+                        "Tool returned multimedia data, but processor doesn't support it. "
+                        "Falling back to text-only content."
+                    )
+                    # Fallback to text-only
+                    message = {"role": "tool", "content": tool_response.text or ""}
+                else:
+                    content = []
+                    if tool_response.image:
+                        content.append({"type": "image"})
+                    if tool_response.video:
+                        content.append({"type": "video"})
+                    if tool_response.text:
+                        content.append({"type": "text", "text": tool_response.text})
+                    message = {"role": "tool", "content": content}
+            else:
+                # Text-only content
+                message = {"role": "tool", "content": tool_response.text or ""}
+            
+            add_messages.append(message)
+        
+        # Tokenize using processor or tokenizer
+        if self.processor is not None and image_data is not None:
+            tool_response_ids = await self.loop.run_in_executor(
+                None,
+                lambda: self.processor.apply_chat_template(
+                    add_messages, add_generation_prompt=True, tokenize=True
+                ),
+            )
+        else:
+            tool_response_ids = await self.loop.run_in_executor(
+                None,
+                lambda: self.tokenizer.apply_chat_template(
+                    add_messages, add_generation_prompt=True, tokenize=True
+                ),
+            )
+        
         # Remove system prompt
         return tool_response_ids[len(self.system_prompt):]
     

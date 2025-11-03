@@ -10,6 +10,8 @@ This module provides a custom trainer that:
 No patching required - uses inheritance and composition.
 """
 
+import logging
+import os
 import numpy as np
 import torch
 from copy import deepcopy
@@ -27,6 +29,9 @@ from tree_search.tree_rollout_manager import TreeAgentLoopManager
 from tree_search.tree_advantage import compute_tree_aware_advantage
 from tree_search.config import get_tree_config
 from tree_search.tree_visualization import visualize_batch_trees
+
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 class TreePPOTrainer(RayPPOTrainer):
@@ -347,9 +352,6 @@ class TreePPOTrainer(RayPPOTrainer):
         potential conflicts with the inference engine.
         """
         from tree_search.config import get_tree_config
-        import logging
-        
-        logger = logging.getLogger(__name__)
         
         # Get current tree config
         tree_config = get_tree_config()
