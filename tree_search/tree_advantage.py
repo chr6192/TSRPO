@@ -163,17 +163,47 @@ def compute_hierarchical_tree_grpo_advantage(
     is_successful = (outcome_rewards > 0).float()
     
     tree_metadata_list = data.non_tensor_batch.get("__tree_metadata__", [])
+    sample_to_tree_map = data.non_tensor_batch.get("__sample_to_tree_map__", [])
+    is_tree_flags = data.non_tensor_batch.get("__is_tree_search__", [])
+    
+    # Validation: Check batch consistency
+    if len(is_tree_flags) > 0 and not all(is_tree_flags):
+        n_tree_samples = sum(is_tree_flags)
+        n_total_samples = len(is_tree_flags)
+        logger.warning(
+            f"[Hierarchical GRPO] Mixed batch detected: "
+            f"{n_tree_samples}/{n_total_samples} are tree samples. "
+            f"This may cause incorrect advantage computation with sample_offset method."
+        )
     
     # DEBUG: Log received tree metadata
-    logger.info(f"[Hierarchical GRPO] Received tree_metadata_list with {len(tree_metadata_list)} entries")
+    logger.info(f"[Hierarchical GRPO] Received tree_metadata_list with {len(tree_metadata_list)} unique trees")
+    logger.info(f"[Hierarchical GRPO]   Batch size: {len(data.batch)}")
+    logger.info(f"[Hierarchical GRPO]   Tree samples: {sum(is_tree_flags) if len(is_tree_flags) > 0 else 0}")
+    
     if len(tree_metadata_list) > 0:
+        # Log first few trees
         for i in range(min(3, len(tree_metadata_list))):
             meta = tree_metadata_list[i]
-            logger.info(f"[Hierarchical GRPO]   Entry {i}: type={type(meta)}, keys={list(meta.keys()) if isinstance(meta, dict) else 'N/A'}")
             if isinstance(meta, dict):
-                logger.info(f"[Hierarchical GRPO]     n_leaves={meta.get('n_leaves', 'MISSING')}")
-                logger.info(f"[Hierarchical GRPO]     hierarchical_sibling_groups={bool(meta.get('hierarchical_sibling_groups'))}")
-                logger.info(f"[Hierarchical GRPO]     leaf_paths={bool(meta.get('leaf_paths'))}")
+                n_leaves = meta.get('n_leaves', 'MISSING')
+                has_groups = bool(meta.get('hierarchical_sibling_groups'))
+                has_paths = bool(meta.get('leaf_paths'))
+                logger.info(
+                    f"[Hierarchical GRPO]   Tree {i}: n_leaves={n_leaves}, "
+                    f"has_groups={has_groups}, has_paths={has_paths}"
+                )
+        
+        # Validate sample_to_tree_map consistency
+        total_expected_leaves = sum(m.get('n_leaves', 0) for m in tree_metadata_list if isinstance(m, dict))
+        total_mapped_samples = len(sample_to_tree_map) if len(sample_to_tree_map) > 0 else 0
+        
+        if total_expected_leaves != total_mapped_samples:
+            logger.error(
+                f"[Hierarchical GRPO] Inconsistency detected: "
+                f"expected {total_expected_leaves} leaves from tree_metadata, "
+                f"but sample_to_tree_map has {total_mapped_samples} entries"
+            )
     
     if len(tree_metadata_list) == 0:
         logger.warning("[Hierarchical GRPO] No tree metadata, fallback to flat GRPO")

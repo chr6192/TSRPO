@@ -188,39 +188,96 @@ class TreeAgentLoopWorker:
             data.non_tensor_batch["uid"] = np.array(expanded_uids, dtype=object)
             logger.info(f"[TreeAgentLoopWorker] Propagated {len(original_uids)} uids to {len(expanded_uids)} trajectories")
         
-        # Add tree metadata to non_tensor_batch
-        tree_structures = []
-        is_tree_flags = []
-        original_indices = []
-        trajectory_indices = []
+        # Add tree metadata to non_tensor_batch with deduplication
+        # Key insight: Same tree's tree_structure is replicated across all its leaves
+        # We need to deduplicate by original_sample_idx (each input sample generates one tree)
         
-        for output in expanded_outputs:
+        # Step 1: Collect unique trees by original_sample_idx
+        tree_id_to_structure = {}  # original_sample_idx -> tree_structure
+        tree_id_to_leaf_indices = {}  # original_sample_idx -> list of global sample indices
+        
+        is_tree_flags = []
+        
+        for sample_idx, output in enumerate(expanded_outputs):
+            orig_idx = output.extra_fields.get("original_sample_idx", -1)
+            traj_idx = output.extra_fields.get("trajectory_idx", -1)
             tree_struct = output.extra_fields.get("tree_structure")
-            if tree_struct:
-                tree_structures.append(tree_struct)
+            
+            if tree_struct and orig_idx >= 0:
+                # This is a tree sample
                 is_tree_flags.append(True)
-                original_indices.append(output.extra_fields.get("original_sample_idx", -1))
-                trajectory_indices.append(output.extra_fields.get("trajectory_idx", -1))
+                
+                # Store tree_structure (only once per unique tree)
+                if orig_idx not in tree_id_to_structure:
+                    tree_id_to_structure[orig_idx] = tree_struct
+                    tree_id_to_leaf_indices[orig_idx] = []
+                
+                # Track which samples belong to this tree
+                tree_id_to_leaf_indices[orig_idx].append(sample_idx)
             else:
-                tree_structures.append({})
+                # Non-tree sample
                 is_tree_flags.append(False)
-                original_indices.append(-1)
-                trajectory_indices.append(-1)
         
         if any(is_tree_flags):
-            # DEBUG: Log tree_structures being added
-            logger.info(f"[TreeAgentLoopWorker] Adding tree metadata: {len(tree_structures)} entries")
-            for i, ts in enumerate(tree_structures[:3]):  # Log first 3
-                logger.info(f"[TreeAgentLoopWorker]   Entry {i}: keys={list(ts.keys())}, is_empty={len(ts)==0}")
+            # Step 2: Build deduplicated unique_tree_structures list
+            # Sort by original_sample_idx to ensure deterministic ordering
+            unique_tree_structures = []
+            orig_idx_to_tree_idx = {}  # original_sample_idx -> tree_idx in unique list
             
-            # 统一使用 __tree_metadata__, __is_tree_search__, __sample_to_tree_map__ 键名
-            data.non_tensor_batch["__tree_metadata__"] = np.array(tree_structures, dtype=object)
+            for tree_idx, orig_idx in enumerate(sorted(tree_id_to_structure.keys())):
+                unique_tree_structures.append(tree_id_to_structure[orig_idx])
+                orig_idx_to_tree_idx[orig_idx] = tree_idx
+            
+            # Step 3: Build sample_to_tree_map with correct format: (tree_idx, leaf_idx)
+            sample_to_tree_map = []
+            
+            for output in expanded_outputs:
+                orig_idx = output.extra_fields.get("original_sample_idx", -1)
+                traj_idx = output.extra_fields.get("trajectory_idx", -1)
+                
+                if orig_idx >= 0 and orig_idx in orig_idx_to_tree_idx:
+                    # This sample belongs to a tree
+                    tree_idx = orig_idx_to_tree_idx[orig_idx]
+                    sample_to_tree_map.append((tree_idx, traj_idx))
+                else:
+                    # Non-tree sample
+                    sample_to_tree_map.append((-1, -1))
+            
+            # Step 4: Validate consistency
+            for tree_idx, tree_struct in enumerate(unique_tree_structures):
+                expected_n_leaves = tree_struct.get("n_leaves", 0)
+                
+                # Count actual leaves for this tree
+                actual_n_leaves = sum(1 for t_idx, _ in sample_to_tree_map if t_idx == tree_idx)
+                
+                if expected_n_leaves != actual_n_leaves:
+                    logger.error(
+                        f"[TreeAgentLoopWorker] Tree {tree_idx} inconsistency: "
+                        f"expected {expected_n_leaves} leaves, got {actual_n_leaves}"
+                    )
+                    logger.error(f"[TreeAgentLoopWorker]   Tree structure keys: {list(tree_struct.keys())}")
+                    logger.error(f"[TreeAgentLoopWorker]   Sample_to_tree_map for this tree: "
+                                f"{[(i, l) for i, (t, l) in enumerate(sample_to_tree_map) if t == tree_idx]}")
+            
+            # Step 5: Store deduplicated metadata
+            data.non_tensor_batch["__tree_metadata__"] = np.array(unique_tree_structures, dtype=object)
             data.non_tensor_batch["__is_tree_search__"] = np.array(is_tree_flags, dtype=bool)
-            # __sample_to_tree_map__ 格式：[(tree_idx, leaf_idx), ...]
-            sample_to_tree_map = list(zip(original_indices, trajectory_indices))
             data.non_tensor_batch["__sample_to_tree_map__"] = np.array(sample_to_tree_map, dtype=object)
             
-            logger.info(f"[TreeAgentLoopWorker] Added tree metadata for {sum(is_tree_flags)} tree trajectories")
+            # Logging
+            logger.info(f"[TreeAgentLoopWorker] Added deduplicated tree metadata:")
+            logger.info(f"[TreeAgentLoopWorker]   Unique trees: {len(unique_tree_structures)}")
+            logger.info(f"[TreeAgentLoopWorker]   Total samples: {len(expanded_outputs)}")
+            logger.info(f"[TreeAgentLoopWorker]   Tree samples: {sum(is_tree_flags)}")
+            
+            # Debug: Log first few trees
+            for i, tree_struct in enumerate(unique_tree_structures[:3]):
+                logger.info(f"[TreeAgentLoopWorker]   Tree {i}: n_leaves={tree_struct.get('n_leaves', 'MISSING')}, "
+                           f"has_hierarchical_groups={bool(tree_struct.get('hierarchical_sibling_groups'))}, "
+                           f"has_leaf_paths={bool(tree_struct.get('leaf_paths'))}")
+            
+            # Debug: Log sample_to_tree_map format
+            logger.info(f"[TreeAgentLoopWorker]   sample_to_tree_map[:5]: {sample_to_tree_map[:5]}")
         
         return data
     
