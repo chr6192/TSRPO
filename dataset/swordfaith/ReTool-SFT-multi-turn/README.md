@@ -3,6 +3,13 @@ license: apache-2.0
 pretty_name: ReTool-SFT-multi-turn
 ---
 
+> [!NOTE]
+> 数据文件(`*.parquet`)未包含在本仓库中,请从 Hugging Face 获取:
+> https://huggingface.co/datasets/swordfaith/ReTool-SFT-multi-turn
+>
+> ```bash
+> huggingface-cli download --repo-type dataset swordfaith/ReTool-SFT-multi-turn --local-dir dataset/swordfaith/ReTool-SFT-multi-turn
+> ```
 
 # ReTool-SFT-multi-turn: Cold-start Multi-turn SFT Data for Tool Use
 

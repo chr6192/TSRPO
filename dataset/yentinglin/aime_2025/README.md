@@ -77,6 +77,14 @@ configs:
     path: part2/train-*
 ---
 
+> [!NOTE]
+> 数据文件(`*.parquet`)未包含在本仓库中,请从 Hugging Face 获取:
+> https://huggingface.co/datasets/yentinglin/aime_2025
+>
+> ```bash
+> huggingface-cli download --repo-type dataset yentinglin/aime_2025 --local-dir dataset/yentinglin/aime_2025
+> ```
+
 # AIME 2025
 
 This dataset contains 30 problems from the 2025 AIME tests, including:

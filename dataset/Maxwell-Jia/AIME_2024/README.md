@@ -16,6 +16,14 @@ data_files:
     path: aime_2024_problems.parquet
 ---
 
+> [!NOTE]
+> 数据文件(`*.parquet`)未包含在本仓库中,请从 Hugging Face 获取:
+> https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
+>
+> ```bash
+> huggingface-cli download --repo-type dataset Maxwell-Jia/AIME_2024 --local-dir dataset/Maxwell-Jia/AIME_2024
+> ```
+
 # AIME 2024 Dataset
 
 ## Dataset Description
